@@ -1,0 +1,373 @@
+/* Interfaz y almacenamiento local */
+'use strict';
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+/* ---------- Base de datos del equipo (IndexedDB) ---------- */
+const DB = {
+  db: null,
+  open: () => new Promise((ok, no) => {
+    const r = indexedDB.open('inspecciones', 1);
+    r.onupgradeneeded = () => ['forms', 'insp', 'photos', 'outbox'].forEach(s => r.result.createObjectStore(s, { keyPath: 'id' }));
+    r.onsuccess = () => { DB.db = r.result; ok(); };
+    r.onerror = () => no(r.error);
+  }),
+  tx: (store, mode, fn) => new Promise((ok, no) => {
+    const t = DB.db.transaction(store, mode), req = fn(t.objectStore(store));
+    t.oncomplete = () => ok(req.result);
+    t.onerror = t.onabort = () => no(t.error);
+  }),
+  get: (s, id) => DB.tx(s, 'readonly', o => o.get(id)),
+  all: s => DB.tx(s, 'readonly', o => o.getAll()),
+  put: (s, v) => DB.tx(s, 'readwrite', o => o.put(v)),
+  del: (s, id) => DB.tx(s, 'readwrite', o => o.delete(id))
+};
+const photo = id => DB.get('photos', id);
+
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.className = 'show';
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = '', 3500);
+}
+function pick(accept, multiple, capture) {
+  return new Promise(ok => {
+    const i = document.createElement('input');
+    i.type = 'file'; i.accept = accept; i.multiple = !!multiple;
+    if (capture) i.capture = 'environment';
+    i.onchange = () => ok(Array.from(i.files));
+    i.click();
+  });
+}
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+async function savePhoto(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const s = Math.min(1, 1280 / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(bmp.width * s); cv.height = Math.round(bmp.height * s);
+  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+  const blob = await new Promise(ok => cv.toBlob(ok, 'image/jpeg', 0.75));
+  const p = { id: uid(), blob, w: cv.width, h: cv.height };
+  await DB.put('photos', p);
+  return p.id;
+}
+
+let view = { name: 'home' };
+function go(v) { view = v; render(); window.scrollTo(0, 0); }
+async function render() {
+  await ({ home: viewHome, config: viewConfig, fill: viewFill, settings: viewSettings }[view.name])();
+}
+function header(title, back) {
+  return `<header>${back ? '<button class="ghost" data-a="home">‹</button>' : ''}<h1>${esc(title)}</h1><span class="net">${navigator.onLine ? '● en línea' : '○ sin conexión'}</span></header>`;
+}
+
+/* ---------- Panel principal ---------- */
+async function viewHome() {
+  const forms = await DB.all('forms'), insps = (await DB.all('insp')).sort((a, b) => b.updated - a.updated), queue = await DB.all('outbox');
+  const q = (view.q || '').toLowerCase();
+  $('#app').innerHTML = header('Formularios') + `<main>
+  <input type="search" id="q" placeholder="Buscar formulario..." value="${esc(view.q || '')}">
+  <div class="row"><button data-a="create">Crear +</button><button class="sec" data-a="importCfg">Importar configuración</button><button class="sec" data-a="settings">Dropbox${queue.length ? ` (${queue.length} pendientes)` : ''}</button></div>
+  ${forms.filter(f => f.name.toLowerCase().includes(q)).map(f => `<div class="card"><b>${esc(f.name)}</b> <span class="tag ${f.active ? 'on' : ''}">${f.active ? 'Activo' : 'Inactivo'}</span>
+    <div class="muted">${f.sections.length} secciones · ${f.sections.reduce((n, s) => n + s.items.length, 0)} ítems · ${f.template ? 'plantilla ✔' : 'sin plantilla Word'}</div>
+    <div class="row">${f.active ? `<button data-a="answer" data-id="${f.id}">Responder</button>` : ''}<button class="sec" data-a="config" data-id="${f.id}">Configurar</button></div></div>`).join('') || '<p class="muted">No hay formularios. Usa “Importar configuración” o “Crear +”.</p>'}
+  ${insps.length ? '<h2>Inspecciones guardadas</h2>' : ''}
+  ${insps.map(i => `<div class="card"><b>${esc(i.title || 'Sin nombre de edificio')}</b><div class="muted">${esc(forms.find(f => f.id === i.formId)?.name)} · ${new Date(i.updated).toLocaleString('es-CL')}</div>
+    <div class="row"><button data-a="resume" data-id="${i.id}">Continuar</button><button class="danger" data-a="delInsp" data-id="${i.id}">Borrar</button></div></div>`).join('')}
+  </main>`;
+  $('#q').oninput = async e => { view.q = e.target.value; const pos = e.target.selectionStart; await viewHome(); $('#q').focus(); $('#q').setSelectionRange(pos, pos); };
+}
+
+/* ---------- Configurar formulario ---------- */
+async function importExcels(form) {
+  const files = await pick('.xlsx', true);
+  let n = 0;
+  for (const f of files) {
+    const secs = await readExcel(await f.arrayBuffer(), f.name);
+    for (const s of secs) {
+      const old = form.sections.find(x => x.name === s.name);
+      if (old && confirm(`La sección "${s.name}" ya existe. ¿Reemplazarla?`)) old.items = s.items; else form.sections.push(s);
+      n += s.items.length;
+    }
+  }
+  await DB.put('forms', form);
+  if (files.length) toast(n + ' ítems importados');
+}
+async function viewConfig() {
+  const f = await DB.get('forms', view.id);
+  view.form = f;
+  $('#app').innerHTML = header('Configurar', true) + `<main>
+  <label>Nombre de la norma<input data-e="name" value="${esc(f.name)}"></label>
+  <label class="check"><input type="checkbox" data-e="active" ${f.active ? 'checked' : ''}> Activo</label>
+  <div class="row"><button data-a="excel">Importar Excel</button><button data-a="template">${f.template ? 'Cambiar' : 'Cargar'} plantilla .docx</button></div>
+  <div class="muted">${f.template ? 'Plantilla: ' + esc(f.templateName) : 'Sin plantilla'}</div>
+  <div class="row"><button class="sec" data-a="exportCfg">Exportar configuración</button><button class="danger" data-a="delForm">Borrar formulario</button></div>
+  <h2>Secciones y preguntas</h2>
+  ${f.sections.map((s, si) => `<details data-k="s${si}" ${view.open?.['s' + si] ? 'open' : ''}><summary>${esc(s.name)} (${s.items.length})</summary>
+    <label>Nombre de la sección<input data-e="sec" data-s="${si}" value="${esc(s.name)}"></label>
+    <div class="row"><button class="sec" data-a="up" data-s="${si}">Subir</button><button class="danger" data-a="delSec" data-s="${si}">Borrar sección</button></div>
+    ${s.items.map((it, ii) => `<div class="edit"><input class="code" data-e="code" data-s="${si}" data-i="${ii}" value="${esc(it.code)}" placeholder="Punto"><textarea data-e="text" data-s="${si}" data-i="${ii}">${esc(it.text)}</textarea><button class="danger" data-a="delItem" data-s="${si}" data-i="${ii}">✕</button></div>`).join('')}
+    <button data-a="addItem" data-s="${si}">+ Pregunta</button></details>`).join('')}
+  <button class="sec" data-a="addSec">+ Sección</button>
+  <h2>Datos generales y listas desplegables</h2>
+  <button class="sec" data-a="lists">Cargar listas desde Excel</button>
+  <p class="muted">En ese Excel, la fila 1 lleva el nombre exacto del campo y debajo van sus opciones.</p>
+  ${f.fields.map((x, i) => `<details data-k="f${i}" ${view.open?.['f' + i] ? 'open' : ''}><summary>${esc(x.group)} / ${esc(x.label)} ${x.options.length ? '▾' : ''}</summary>
+    <label>Tipo<select data-e="type" data-i="${i}">${[['text', 'Texto'], ['date', 'Fecha'], ['list', 'Lista desplegable']].map(([v, l]) => `<option value="${v}" ${x.type === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+    <label>Opciones (una por línea)<textarea data-e="options" data-i="${i}" rows="4">${esc(x.options.join('\n'))}</textarea></label>
+    <label>Valor precargado<input data-e="def" data-i="${i}" value="${esc(x.def)}"></label></details>`).join('')}
+  </main>`;
+  document.querySelectorAll('details').forEach(d => d.ontoggle = () => (view.open = view.open || {})[d.dataset.k] = d.open);
+}
+async function editConfig(e) {
+  const t = e.target, k = t.dataset.e, f = view.form, { s, i } = t.dataset;
+  if (k === 'name') f.name = t.value;
+  else if (k === 'active') f.active = t.checked;
+  else if (k === 'sec') f.sections[s].name = t.value;
+  else if (k === 'code' || k === 'text') f.sections[s].items[i][k] = t.value;
+  else if (k === 'options') { f.fields[i].options = t.value.split('\n').map(x => x.trim()).filter(Boolean); if (f.fields[i].options.length) f.fields[i].type = 'list'; }
+  else f.fields[i][k] = t.value;
+  await DB.put('forms', f);
+}
+
+/* ---------- Llenado en terreno ---------- */
+async function startInspection(form) {
+  const insp = { id: uid(), formId: form.id, created: Date.now(), updated: Date.now(), title: '', data: {}, answers: {}, general: [{ text: '', photos: [] }] };
+  form.fields.forEach(f => { if (f.def) insp.data[f.id] = f.def; });
+  await DB.put('insp', insp);
+  go({ name: 'fill', id: insp.id, page: 0 });
+}
+function titleOf(form, insp) {
+  const f = form.fields.find(x => /\/ Edificio$/i.test(x.id));
+  return (f && insp.data[f.id] || '').trim();
+}
+let saveChain = Promise.resolve();
+function saveInsp() {
+  view.insp.updated = Date.now();
+  view.insp.title = titleOf(view.form, view.insp);
+  const copy = structuredClone(view.insp);
+  return saveChain = saveChain.then(() => DB.put('insp', copy));
+}
+async function thumbs(ids, attrs) {
+  let h = '';
+  for (let i = 0; i < ids.length; i++) {
+    const p = await photo(ids[i]);
+    if (p) { const u = URL.createObjectURL(p.blob); viewFill.urls.push(u); h += `<figure><img src="${u}"><button class="danger" data-a="delPhoto" ${attrs} data-p="${i}">✕</button></figure>`; }
+  }
+  return `<div class="thumbs">${h}</div><div class="row"><button class="sec" data-a="camera" ${attrs}>📷 Cámara</button><button class="sec" data-a="gallery" ${attrs}>🖼 Galería</button></div>`;
+}
+async function itemHtml(it) {
+  const a = view.insp.answers[it.id] || {};
+  return `<div class="card item" id="it-${it.id}"><div><b>${esc(it.code)}</b> ${esc(it.text)}</div>
+  <div class="yn">${['SI', 'NO', 'N/A'].map(v => `<button class="${a.v === v ? 'sel ' + v.replace('/', '') : ''}" data-a="ans" data-item="${it.id}" data-v="${v}">${v}</button>`).join('')}</div>
+  ${a.v === 'NO' ? `<textarea data-obs="${it.id}" placeholder="Observación" rows="3">${esc(a.obs)}</textarea>${await thumbs(a.photos || [], `data-item="${it.id}"`)}` : ''}</div>`;
+}
+async function viewFill() {
+  (viewFill.urls || []).forEach(URL.revokeObjectURL); viewFill.urls = [];
+  if (view.insp?.id !== view.id) { view.insp = await DB.get('insp', view.id); view.form = await DB.get('forms', view.insp.formId); }
+  const { insp, form } = view, pages = ['Datos generales', ...form.sections.map(s => s.name), 'OBSERVACIONES GENERALES', 'Finalizar'];
+  const p = view.page, last = pages.length - 1;
+  let h = '';
+  if (p === 0) {
+    let g = '';
+    for (const f of form.fields) {
+      if (f.group !== g) { g = f.group; h += `<h2>${esc(g)}</h2>`; }
+      const v = insp.data[f.id] || '';
+      h += `<label>${esc(f.label)}${f.type === 'list'
+        ? `<select data-field="${esc(f.id)}"><option value=""></option>${[...new Set([...f.options, v].filter(Boolean))].map(o => `<option ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`
+        : `<input type="${f.type}" data-field="${esc(f.id)}" value="${esc(v)}">`}</label>`;
+    }
+  } else if (p <= form.sections.length) {
+    for (const it of form.sections[p - 1].items) h += await itemHtml(it);
+  } else if (p === last - 1) {
+    for (let i = 0; i < insp.general.length; i++) {
+      const g = insp.general[i];
+      h += `<div class="card"><b>Observación ${i + 1}</b><label>DESCRIPCION<textarea data-gen="${i}" rows="3">${esc(g.text)}</textarea></label><b>Imagen</b>${await thumbs(g.photos, `data-g="${i}"`)}<button class="danger" data-a="delGroup" data-g="${i}">Quitar grupo</button></div>`;
+    }
+    h += '<button data-a="addGroup">+ Agregar otro grupo de preguntas</button>';
+  } else {
+    const items = form.sections.flatMap(s => s.items), count = v => items.filter(it => insp.answers[it.id]?.v === v).length;
+    const pend = items.length - count('SI') - count('NO') - count('N/A');
+    h = `<div class="card">SI: ${count('SI')} · <b>NO: ${count('NO')}</b> · N/A: ${count('N/A')} · Sin responder: ${pend}</div>
+    <label class="check"><input type="checkbox" id="onlyNo" checked> En el Word dejar solo los puntos con NO</label>
+    <button data-a="generate">Generar informe (Word + PDF)</button><div id="result"></div>`;
+  }
+  $('#app').innerHTML = header(pages[p], true) + `<main>
+  <select id="jump">${pages.map((n, i) => `<option value="${i}" ${i === p ? 'selected' : ''}>${i + 1}/${pages.length} ${esc(n)}</option>`).join('')}</select>
+  <input type="search" id="find" placeholder="Buscar elemento..."><div id="hits"></div>${h}</main>
+  <footer><button class="sec" data-a="prev" ${p === 0 ? 'disabled' : ''}>Anterior</button><button data-a="next" ${p === last ? 'disabled' : ''}>Siguiente</button></footer>`;
+  $('#jump').onchange = e => go({ ...view, page: +e.target.value });
+  $('#find').oninput = e => {
+    const q = e.target.value.trim().toLowerCase();
+    const hits = q.length < 2 ? [] : form.sections.flatMap((s, si) => s.items.filter(it => (it.code + ' ' + it.text).toLowerCase().includes(q)).map(it => ({ it, si }))).slice(0, 12);
+    $('#hits').innerHTML = hits.map(x => `<button class="hit" data-a="jumpItem" data-s="${x.si}" data-item="${x.it.id}">${esc(x.it.code)} ${esc(x.it.text)}</button>`).join('');
+  };
+}
+async function refresh() { const y = window.scrollY; await viewFill(); window.scrollTo(0, y); }
+
+async function generate() {
+  const { form, insp } = view, onlyNo = $('#onlyNo').checked, out = $('#result');
+  if (!titleOf(form, insp)) return toast('Escribe el nombre del Edificio en Datos generales');
+  out.textContent = 'Generando...';
+  try {
+    await saveChain;
+    const safe = s => s.replace(/[\\/:*?"<>|]/g, '-').trim().replace(/\.+$/, '');
+    const building = safe(titleOf(form, insp));
+    const d = new Date(insp.created), pad = n => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+    const base = `${building} ${safe(form.name)} ${stamp}`;
+    const files = [[`Checklist ${base}.pdf`, await makePdf(form, insp, photo, building + ' - ' + stamp.slice(0, 10))]];
+    let note = '';
+    if (form.template) {
+      const { blob, report } = await fillDocx(form.template, form, insp, photo, { onlyNo });
+      files.unshift([`Informe ${base}.docx`, blob]);
+      if (report.unplaced.length) note = `Puntos que no existen en la plantilla (quedaron en Observaciones generales): ${report.unplaced.join(', ')}`;
+    } else note = 'Este formulario no tiene plantilla Word.';
+    for (const [name, blob] of files) await DB.put('outbox', { id: `/${building}/${name}`, blob });
+    const ids = [];
+    form.sections.forEach(s => s.items.forEach(it => { const a = insp.answers[it.id]; (a?.photos || []).forEach((id, n) => ids.push([id, `${it.code || 'item'}_${n + 1}`])); }));
+    insp.general.forEach((g, i) => g.photos.forEach((id, n) => ids.push([id, `general${i + 1}_${n + 1}`])));
+    for (const [id, label] of ids) { const ph = await photo(id); if (ph) await DB.put('outbox', { id: `/${building}/Fotos ${stamp}/${safe(label)}_${id.slice(-4)}.jpg`, blob: ph.blob }); }
+    viewFill.files = files;
+    out.innerHTML = files.map((f, i) => `<button class="sec" data-a="dl" data-i="${i}">⬇ Descargar ${esc(f[0])}</button>`).join('') +
+      `<p class="muted">${esc(note)}</p><p class="muted">${Dbx.connected ? 'Se subirá a Dropbox cuando haya internet.' : 'Dropbox no está conectado: los archivos quedan en cola en este equipo.'}</p>`;
+    Dbx.flush();
+  } catch (e) { console.error(e); out.textContent = 'Error: ' + e.message; }
+}
+
+/* ---------- Dropbox ---------- */
+async function viewSettings() {
+  const queue = await DB.all('outbox');
+  $('#app').innerHTML = header('Dropbox', true) + `<main>
+  <p>Estado: <b>${Dbx.connected ? 'Conectado' : 'No conectado'}</b></p>
+  <label>App key<input id="key" value="${esc(Dbx.key)}"></label>
+  <button data-a="dbxConnect">Conectar Dropbox</button>${Dbx.connected ? '<button class="danger" data-a="dbxOff">Desconectar</button>' : ''}
+  <p class="muted">Redirect URI que debes copiar en Dropbox:<br><b>${esc(Dbx.redirect())}</b></p>
+  <h2>Pendientes de subir: ${queue.length}</h2><button class="sec" data-a="sync">Subir ahora</button>
+  <ul>${queue.map(f => `<li class="muted">${esc(f.id)}</li>`).join('')}</ul></main>`;
+}
+
+/* ---------- Exportar / importar configuración ---------- */
+const toB64 = buf => new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.readAsDataURL(new Blob([buf])); });
+const fromB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+
+/* ---------- Acciones ---------- */
+const actions = {
+  home: () => go({ name: 'home' }),
+  settings: () => go({ name: 'settings' }),
+  config: b => go({ name: 'config', id: b.dataset.id }),
+  async create() {
+    const name = prompt('Nombre de la norma (ej. NCh 440/1:2014)');
+    if (!name) return;
+    const f = { id: uid(), name, active: true, sections: [], fields: [], template: null };
+    await DB.put('forms', f);
+    go({ name: 'config', id: f.id });
+  },
+  async importCfg() {
+    const [file] = await pick('.json,application/json');
+    if (!file) return;
+    const f = JSON.parse(await file.text());
+    if (!f.sections) return toast('Ese archivo no es una configuración');
+    if (f.template) f.template = fromB64(f.template);
+    await DB.put('forms', f); toast('Configuración importada'); render();
+  },
+  async exportCfg() {
+    const f = { ...view.form };
+    if (f.template) f.template = await toB64(f.template);
+    download(new Blob([JSON.stringify(f)], { type: 'application/json' }), `config ${f.name.replace(/[^\w-]+/g, '_')}.json`);
+  },
+  async excel() { await importExcels(view.form); render(); },
+  async template() {
+    const [file] = await pick('.docx');
+    if (!file) return;
+    const buf = await file.arrayBuffer(), f = view.form;
+    const fields = await readTemplateFields(buf);
+    fields.forEach(x => { const old = f.fields.find(o => o.id === x.id); if (old) Object.assign(x, { type: old.type, options: old.options, def: old.def }); });
+    Object.assign(f, { template: buf, templateName: file.name, fields });
+    await DB.put('forms', f); toast(`Plantilla cargada: ${fields.length} datos detectados`); render();
+  },
+  async lists() {
+    const [file] = await pick('.xlsx');
+    if (!file) return;
+    const lists = await readLists(await file.arrayBuffer());
+    let n = 0;
+    view.form.fields.forEach(x => { const l = lists[x.label] || lists[x.id]; if (l) { x.options = l; x.type = 'list'; n++; } });
+    await DB.put('forms', view.form); toast(n + ' listas cargadas'); render();
+  },
+  async delForm() { if (confirm('¿Borrar este formulario?')) { await DB.del('forms', view.id); go({ name: 'home' }); } },
+  async addSec() { const n = prompt('Nombre de la sección'); if (n) { view.form.sections.push({ id: uid(), name: n, items: [] }); await DB.put('forms', view.form); render(); } },
+  async delSec(b) { if (confirm('¿Borrar la sección completa?')) { view.form.sections.splice(b.dataset.s, 1); view.open = {}; await DB.put('forms', view.form); render(); } },
+  async up(b) { const i = +b.dataset.s, s = view.form.sections; if (i) { [s[i - 1], s[i]] = [s[i], s[i - 1]]; view.open = {}; await DB.put('forms', view.form); render(); } },
+  async addItem(b) { view.form.sections[b.dataset.s].items.push({ id: uid(), code: '', text: '' }); await DB.put('forms', view.form); render(); },
+  async delItem(b) { if (confirm('¿Borrar la pregunta?')) { view.form.sections[b.dataset.s].items.splice(b.dataset.i, 1); await DB.put('forms', view.form); render(); } },
+
+  async answer(b) { startInspection(await DB.get('forms', b.dataset.id)); },
+  resume: b => go({ name: 'fill', id: b.dataset.id, page: 0 }),
+  async delInsp(b) {
+    if (!confirm('¿Borrar esta inspección y sus fotos de este equipo?')) return;
+    const i = await DB.get('insp', b.dataset.id);
+    for (const id of [...Object.values(i.answers).flatMap(a => a.photos || []), ...i.general.flatMap(g => g.photos)]) await DB.del('photos', id);
+    await DB.del('insp', i.id); render();
+  },
+  prev: () => go({ ...view, page: view.page - 1 }),
+  next: () => go({ ...view, page: view.page + 1 }),
+  async jumpItem(b) { view.page = +b.dataset.s + 1; await viewFill(); $('#it-' + b.dataset.item).scrollIntoView({ block: 'center' }); },
+  async ans(b) {
+    const a = view.insp.answers[b.dataset.item] = view.insp.answers[b.dataset.item] || {};
+    a.v = a.v === b.dataset.v ? '' : b.dataset.v;
+    await saveInsp(); refresh();
+  },
+  camera: b => addPhotos(b, true),
+  gallery: b => addPhotos(b, false),
+  async delPhoto(b) {
+    if (!confirm('¿Borrar la foto?')) return;
+    const [id] = photoList(b).splice(+b.dataset.p, 1);
+    await saveInsp(); await DB.del('photos', id); refresh();
+  },
+  async addGroup() { view.insp.general.push({ text: '', photos: [] }); await saveInsp(); refresh(); },
+  async delGroup(b) { if (confirm('¿Quitar este grupo?')) { view.insp.general.splice(b.dataset.g, 1); await saveInsp(); refresh(); } },
+  generate,
+  dl: b => { const [name, blob] = viewFill.files[b.dataset.i]; download(blob, name); },
+  dbxConnect: () => $('#key').value.trim() ? Dbx.connect($('#key').value) : toast('Pega la App key'),
+  dbxOff: () => { Dbx.disconnect(); render(); },
+  sync: () => !Dbx.connected ? toast('Primero conecta Dropbox') : !navigator.onLine ? toast('Sin internet') : Dbx.flush()
+};
+function photoList(b) {
+  if (b.dataset.g !== undefined) return view.insp.general[b.dataset.g].photos;
+  const a = view.insp.answers[b.dataset.item];
+  return a.photos = a.photos || [];
+}
+async function addPhotos(b, camera) {
+  const files = await pick('image/*', !camera, camera);
+  for (const f of files) photoList(b).push(await savePhoto(f));
+  await saveInsp(); refresh();
+}
+
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-a]');
+  if (!b) return;
+  try { await actions[b.dataset.a](b); } catch (err) { console.error(err); toast('Error: ' + err.message); }
+});
+document.addEventListener('input', e => {
+  const t = e.target;
+  if (t.dataset.field !== undefined) view.insp.data[t.dataset.field] = t.value;
+  else if (t.dataset.obs) view.insp.answers[t.dataset.obs].obs = t.value;
+  else if (t.dataset.gen !== undefined) view.insp.general[t.dataset.gen].text = t.value;
+  else return;
+  saveInsp();
+});
+document.addEventListener('change', e => { if (e.target.dataset.e) editConfig(e); });
+document.addEventListener('queue', () => { if (view.name === 'settings' || view.name === 'home') render(); });
+window.addEventListener('online', () => Dbx.flush());
+
+(async () => {
+  await DB.open();
+  navigator.storage?.persist?.();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+  try { if (await Dbx.finishLogin()) toast('Dropbox conectado ✔'); } catch (e) { toast(e.message); }
+  await render();
+  Dbx.flush();
+})();

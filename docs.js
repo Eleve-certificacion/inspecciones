@@ -1,0 +1,374 @@
+/* Lectura de Excel, rellenado de Word y creación de PDF. Todo ocurre en el equipo. */
+'use strict';
+const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const parseXml = s => new DOMParser().parseFromString(s, 'application/xml');
+const all = (n, tag) => Array.from(n.getElementsByTagNameNS('*', tag));
+const kids = (n, tag) => Array.from(n.children).filter(c => c.localName === tag);
+const textOf = n => kids(n, 'p').map(p => Array.from(p.getElementsByTagNameNS(W, 't')).map(t => t.textContent).join('')).join(' ').trim();
+
+/* Clave de comparación de puntos normativos */
+function normKey(s) {
+  let k = String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .replace(/\s+/g, '').replace(/,/g, '.').replace(/\.+$/, '');
+  k = k.replace(/^sis(?=\d)/, '').replace(/^inclusion([a-z])$/, 'numeral3letra$1');
+  return k;
+}
+
+/* ---------- Excel ---------- */
+async function readExcel(buffer, fileName) {
+  const zip = await JSZip.loadAsync(buffer);
+  const xml = async p => zip.file(p) ? parseXml(await zip.file(p).async('string')) : null;
+  const ss = await xml('xl/sharedStrings.xml');
+  const shared = ss ? all(ss, 'si').map(si => all(si, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join('')) : [];
+  const rels = {};
+  all(await xml('xl/_rels/workbook.xml.rels'), 'Relationship').forEach(r => rels[r.getAttribute('Id')] = r.getAttribute('Target'));
+  const sheets = all(await xml('xl/workbook.xml'), 'sheet');
+  const out = [];
+  for (const s of sheets) {
+    const rid = s.getAttribute('r:id') || s.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+    let target = rels[rid].replace(/^\//, '');
+    if (!target.startsWith('xl/')) target = 'xl/' + target;
+    const doc = await xml(target);
+    const rows = all(doc, 'row').map(row => {
+      const cells = [];
+      all(row, 'c').forEach(c => {
+        const col = (c.getAttribute('r') || 'A').replace(/\d/g, '').split('').reduce((a, ch) => a * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+        const t = c.getAttribute('t'), v = all(c, 'v')[0];
+        cells[col] = t === 's' ? shared[+v.textContent] : t === 'inlineStr' ? all(c, 't').map(x => x.textContent).join('') : v ? v.textContent : '';
+      });
+      return cells;
+    });
+    const sheetName = s.getAttribute('name');
+    let title = /^(hoja|sheet)\s*\d*$/i.test(sheetName) ? '' : sheetName;
+    const items = [];
+    for (const r of rows) {
+      const code = String(r[0] || '').trim(), q = String(r[1] || '').trim();
+      if (/^punto/i.test(code)) { if (!title) title = q; continue; }
+      if (!q) continue;
+      items.push({ id: uid(), code, text: q });
+    }
+    if (items.length) out.push({ id: uid(), name: title || fileName.replace(/\.xlsx$/i, ''), items });
+  }
+  return out;
+}
+
+/* Primera fila = nombre del campo; debajo, sus opciones */
+async function readLists(buffer) {
+  const zip = await JSZip.loadAsync(buffer);
+  const ssf = zip.file('xl/sharedStrings.xml');
+  const shared = ssf ? all(parseXml(await ssf.async('string')), 'si').map(si => all(si, 't').map(t => t.textContent).join('')) : [];
+  const lists = {};
+  for (const f of zip.file(/^xl\/worksheets\/sheet\d+\.xml$/)) {
+    const heads = {};
+    all(parseXml(await f.async('string')), 'c').forEach(c => {
+      const m = c.getAttribute('r').match(/^([A-Z]+)(\d+)$/), v = all(c, 'v')[0];
+      const val = c.getAttribute('t') === 's' ? shared[+v.textContent] : c.getAttribute('t') === 'inlineStr' ? all(c, 't')[0].textContent : v ? v.textContent : '';
+      if (!val.trim()) return;
+      if (m[2] === '1') heads[m[1]] = val.trim();
+      else if (heads[m[1]]) (lists[heads[m[1]]] = lists[heads[m[1]]] || []).push(val.trim());
+    });
+  }
+  return lists;
+}
+
+/* ---------- Plantilla Word: campos de datos generales ---------- */
+async function readTemplateFields(buffer) {
+  const zip = await JSZip.loadAsync(buffer);
+  const doc = parseXml(await zip.file('word/document.xml').async('string'));
+  const body = all(doc, 'body')[0];
+  const fields = [];
+  let section = 'Portada', t = -1, donePoints = false;
+  for (const el of Array.from(body.children)) {
+    if (el.localName === 'p') {
+      const s = Array.from(el.getElementsByTagNameNS(W, 't')).map(x => x.textContent).join('').trim();
+      if (/^\d+\.\d+\s/.test(s) && s.length < 60) section = s.replace(/^[\d.]+\s*/, '');
+      continue;
+    }
+    if (el.localName !== 'tbl') continue;
+    t++;
+    const rows = kids(el, 'tr');
+    if (rows.length > 40) donePoints = true;
+    if (donePoints) continue;
+    rows.forEach((tr, r) => {
+      const c = kids(tr, 'tc');
+      if (c.length !== 4) return;
+      [0, 2].forEach(i => {
+        const label = textOf(c[i]);
+        if (!label) return;
+        const def = textOf(c[i + 1]);
+        fields.push({ id: section + ' / ' + label, group: section, label, type: /fecha/i.test(label) && !/revisión$/i.test(label) ? 'date' : 'text', options: [], def, t, r, c: i + 1 });
+      });
+    });
+  }
+  const tags = new Set();
+  const full = all(doc, 'p').map(p => Array.from(p.getElementsByTagNameNS(W, 't')).map(x => x.textContent).join('')).join('\n');
+  (full.match(/\{\{[^{}]+\}\}/g) || []).forEach(m => tags.add(m.slice(2, -2).trim()));
+  tags.forEach(tag => { if (!/^\d/.test(tag) && !fields.some(f => f.label === tag)) fields.push({ id: 'Etiquetas / ' + tag, group: 'Etiquetas', label: tag, type: 'text', options: [], def: '' }); });
+  return fields;
+}
+
+/* ---------- Rellenado del Word ---------- */
+function el(doc, tag, attrs) {
+  const n = doc.createElementNS(W, 'w:' + tag);
+  for (const k in attrs || {}) n.setAttributeNS(W, 'w:' + k, attrs[k]);
+  return n;
+}
+function makeRun(doc, text, rPr) {
+  const r = el(doc, 'r');
+  if (rPr) r.appendChild(rPr.cloneNode(true));
+  String(text).split('\n').forEach((line, i) => {
+    if (i) r.appendChild(el(doc, 'br'));
+    const t = el(doc, 't');
+    t.setAttribute('xml:space', 'preserve');
+    t.textContent = line.replace(/[\u0000-\u0008\u000b-\u001f]/g, '');
+    r.appendChild(t);
+  });
+  return r;
+}
+function makeP(doc, text, rPr, align) {
+  const p = el(doc, 'p'), pPr = el(doc, 'pPr');
+  pPr.appendChild(el(doc, 'spacing', { before: '40', after: '40' }));
+  pPr.appendChild(el(doc, 'jc', { val: align || 'left' }));
+  p.appendChild(pPr);
+  if (text) p.appendChild(makeRun(doc, text, rPr));
+  return p;
+}
+/* Sustituye el texto de un párrafo conservando el formato del primer tramo */
+function setParagraph(doc, p, text) {
+  const runs = kids(p, 'r');
+  const rPr = runs.length ? kids(runs[0], 'rPr')[0] : (kids(p, 'pPr')[0] && kids(kids(p, 'pPr')[0], 'rPr')[0]);
+  const keep = rPr ? rPr.cloneNode(true) : null;
+  if (keep) kids(keep, 'color').forEach(c => keep.removeChild(c));
+  Array.from(p.children).forEach(c => { if (c.localName !== 'pPr') p.removeChild(c); });
+  p.appendChild(makeRun(doc, text, keep));
+}
+function setCell(doc, tc, text) {
+  let ps = kids(tc, 'p');
+  if (!ps.length) { ps = [el(doc, 'p')]; tc.appendChild(ps[0]); }
+  setParagraph(doc, ps[0], text);
+  ps.slice(1).forEach(p => tc.removeChild(p));
+}
+
+async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
+  const zip = await JSZip.loadAsync(templateBuffer);
+  const doc = parseXml(await zip.file('word/document.xml').async('string'));
+  let rels = await zip.file('word/_rels/document.xml.rels').async('string');
+  let types = await zip.file('[Content_Types].xml').async('string');
+  let imgN = 0;
+  const body = all(doc, 'body')[0];
+  const tables = kids(body, 'tbl');
+  const report = { placed: 0, unplaced: [] };
+
+  async function picture(photoId, maxW) {
+    const ph = await photoStore(photoId);
+    if (!ph) return null;
+    const n = ++imgN, rid = 'rIdInsp' + n;
+    zip.file('word/media/insp_' + n + '.jpg', await ph.blob.arrayBuffer());
+    rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/insp_${n}.jpg"/></Relationships>`);
+    let cx = maxW, cy = Math.round(cx * ph.h / ph.w);
+    const maxH = 2520000;
+    if (cy > maxH) { cy = maxH; cx = Math.round(cy * ph.w / ph.h); }
+    const xml = `<w:p xmlns:w="${W}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:pPr><w:spacing w:before="40" w:after="40"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${9000 + n}" name="Foto ${n}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${9000 + n}" name="insp_${n}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+    return doc.importNode(parseXml(xml).documentElement, true);
+  }
+  const cellWidth = tc => {
+    const w = all(tc, 'tcW')[0];
+    const dxa = w ? +(w.getAttribute('w:w') || 0) : 0;
+    return Math.min(Math.max((dxa || 3800) * 635 - 160000, 900000), 3400000);
+  };
+  const fontOf = tr => {
+    const r = all(tr, 'rPr').find(x => x.parentNode.localName === 'r');
+    const out = el(doc, 'rPr');
+    if (r) kids(r, 'rFonts').concat(kids(r, 'sz'), kids(r, 'szCs')).forEach(x => out.appendChild(x.cloneNode(true)));
+    return out;
+  };
+  async function writeCell(tc, entries, rPr) {
+    const existing = textOf(tc);
+    if (!existing && !all(tc, 'drawing').length) kids(tc, 'p').forEach(p => tc.removeChild(p));
+    for (const e of entries) {
+      tc.appendChild(makeP(doc, e.text, rPr));
+      for (const id of e.photos) { const p = await picture(id, cellWidth(tc)); if (p) tc.appendChild(p); }
+    }
+    if (!kids(tc, 'p').length) tc.appendChild(el(doc, 'p'));
+  }
+
+  /* 1. Datos generales */
+  const val = f => insp.data[f.id] || '';
+  const show = f => f.type === 'date' && val(f) ? val(f).split('-').reverse().join('-') : val(f);
+  for (const f of form.fields) {
+    if (f.t === undefined || !val(f)) continue;
+    const tbl = tables[f.t], tr = tbl && kids(tbl, 'tr')[f.r], tc = tr && kids(tr, 'tc')[f.c];
+    if (tc) setCell(doc, tc, show(f));
+  }
+  const find = re => { const f = form.fields.find(x => re.test(x.id) && val(x)); return f ? val(f) : ''; };
+  const cover = {
+    'Nombre Edificio': find(/\/ Edificio$/i),
+    'Dirección, Comuna, Ciudad': find(/GENERALES \/ Dirección$/i),
+    'Ascensores XXA y XXA': find(/\/ Equipos$/i) && 'Ascensores ' + find(/\/ Equipos$/i)
+  };
+  all(doc, 'p').forEach(p => {
+    const s = Array.from(p.getElementsByTagNameNS(W, 't')).map(t => t.textContent).join('');
+    if (cover[s.trim()]) { setParagraph(doc, p, cover[s.trim()]); return; }
+    if (s.includes('{{')) {
+      const out = s.replace(/\{\{([^{}]+)\}\}/g, (m, k) => {
+        const f = form.fields.find(x => x.label === k.trim());
+        return f ? show(f) : m;
+      });
+      if (out !== s) setParagraph(doc, p, out);
+    }
+  });
+
+  /* 2. Puntos marcados NO */
+  const noItems = [];
+  form.sections.forEach(sec => sec.items.forEach(it => {
+    const a = insp.answers[it.id];
+    if (a && a.v === 'NO') noItems.push({ it, sec, key: normKey(it.word || it.code), entry: { text: (a.obs || '').trim() || it.text, photos: a.photos || [] } });
+  }));
+  const allKeys = new Set(form.sections.flatMap(s => s.items.map(i => normKey(i.word || i.code))).filter(Boolean));
+
+  let pointsTable = null, best = 0;
+  tables.forEach(t => {
+    const n = kids(t, 'tr').filter(tr => { const c = kids(tr, 'tc'); return c.length >= 3 && allKeys.has(normKey(textOf(c[0]))); }).length;
+    if (n > best) { best = n; pointsTable = t; }
+  });
+
+  /* Evita que el texto y su foto queden en páginas distintas */
+  const noSplit = tr => {
+    let pr = kids(tr, 'trPr')[0];
+    if (!pr) { pr = el(doc, 'trPr'); tr.insertBefore(pr, kids(tr, 'tc')[0]); }
+    if (!kids(pr, 'cantSplit').length) pr.appendChild(el(doc, 'cantSplit'));
+  };
+  const done = new Set(), filledRows = new Set();
+  if (pointsTable) {
+    for (const tr of kids(pointsTable, 'tr')) {
+      const c = kids(tr, 'tc');
+      if (c.length < 3) continue;
+      const k = normKey(textOf(c[0]));
+      const hits = noItems.filter(x => x.key && x.key === k && !done.has(x));
+      if (!hits.length) continue;
+      await writeCell(c[c.length - 1], hits.map(h => h.entry), fontOf(c[1]));
+      noSplit(tr);
+      hits.forEach(h => done.add(h));
+      filledRows.add(tr);
+      report.placed += hits.length;
+    }
+  }
+  /* Etiquetas {{15.11}} en cualquier parte */
+  for (const p of all(doc, 'p')) {
+    const s = Array.from(p.getElementsByTagNameNS(W, 't')).map(t => t.textContent).join('');
+    const m = s.match(/\{\{\s*([^{}]+?)\s*\}\}/);
+    if (!m) continue;
+    const hits = noItems.filter(x => x.key === normKey(m[1]));
+    if (!hits.length && !allKeys.has(normKey(m[1]))) continue;
+    setParagraph(doc, p, s.replace(m[0], hits.map(h => h.entry.text).join('\n')));
+    let after = p;
+    for (const h of hits) {
+      for (const id of h.entry.photos) { const pic = await picture(id, 2600000); if (pic) { after.parentNode.insertBefore(pic, after.nextSibling); after = pic; } }
+      if (!done.has(h)) { done.add(h); report.placed++; }
+    }
+    let row = p; while (row && row.localName !== 'tr') row = row.parentNode;
+    if (row && hits.length) filledRows.add(row);
+  }
+
+  /* 3. Observaciones generales (+ puntos NO que no existen en la plantilla) */
+  const rest = noItems.filter(x => !done.has(x));
+  report.unplaced = rest.map(x => x.it.code || x.it.text);
+  const general = rest.map(x => ({ text: `Punto ${x.it.code} (${x.sec.name}): ${x.entry.text}`, photos: x.entry.photos }))
+    .concat(insp.general.filter(g => g.text.trim() || g.photos.length).map(g => ({ text: g.text.trim(), photos: g.photos })));
+  let obsDone = false;
+  for (const t of tables) {
+    const rows = kids(t, 'tr');
+    const h = rows.findIndex(tr => { const s = kids(tr, 'tc').map(textOf).join('|').toUpperCase(); return s.includes('OBSERVACION') && s.includes('REGISTRO'); });
+    if (h < 0) continue;
+    const blanks = [];
+    for (let i = h + 1; i < rows.length && kids(rows[i], 'tc').length === 3; i++) blanks.push(rows[i]);
+    if (!blanks.length) continue;
+    const model = blanks[0].cloneNode(true), end = blanks[blanks.length - 1].nextSibling;
+    blanks.forEach(b => t.removeChild(b));
+    for (let i = 0; i < general.length; i++) {
+      const tr = model.cloneNode(true), c = kids(tr, 'tc'), rPr = fontOf(rows[h - 1] || rows[h]);
+      t.insertBefore(tr, end);
+      setCell(doc, c[0], String(i + 1));
+      await writeCell(c[1], [{ text: general[i].text, photos: [] }], rPr);
+      await writeCell(c[2], [{ text: '', photos: general[i].photos }], rPr);
+      noSplit(tr);
+    }
+    if (!general.length) t.insertBefore(model, end);
+    obsDone = true;
+    break;
+  }
+  if (!obsDone && general.length) {
+    const sect = kids(body, 'sectPr')[0];
+    body.insertBefore(makeP(doc, 'OBSERVACIONES GENERALES'), sect);
+    for (const g of general) {
+      body.insertBefore(makeP(doc, g.text), sect);
+      for (const id of g.photos) { const p = await picture(id, 3000000); if (p) body.insertBefore(p, sect); }
+    }
+  }
+
+  /* 4. Dejar solo los puntos con NO */
+  if (opts.onlyNo && pointsTable) {
+    const rows = kids(pointsTable, 'tr');
+    const isHeader = tr => { const c = kids(tr, 'tc'); return c.length >= 3 && /GENERALIDADES/i.test(textOf(c[1])); };
+    const isItem = tr => { const c = kids(tr, 'tc'); return c.length >= 3 && /^(\d+([.,]\d+)+|numeral)/i.test(textOf(c[0])); };
+    const remove = new Set();
+    rows.forEach((tr, i) => {
+      if (!isHeader(tr)) return;
+      let j = i + 1, any = false;
+      const section = [];
+      while (j < rows.length && !isHeader(rows[j])) {
+        const c = kids(rows[j], 'tc');
+        if (isItem(rows[j])) { section.push(rows[j]); if (filledRows.has(rows[j])) any = true; }
+        else if (c.length >= 3 && !c.map(textOf).join('') && !all(rows[j], 'drawing').length) remove.add(rows[j]);
+        else if (c.length >= 3) break;
+        j++;
+      }
+      section.forEach(r => { if (!filledRows.has(r)) remove.add(r); });
+      if (!any) {
+        remove.add(tr);
+        for (let k = i - 1; k >= 0 && kids(rows[k], 'tc').length === 1; k--) remove.add(rows[k]);
+      }
+    });
+    remove.forEach(r => r.parentNode && r.parentNode.removeChild(r));
+  }
+
+  if (!/Extension="jpg"/i.test(types)) types = types.replace('<Default ', '<Default Extension="jpg" ContentType="image/jpeg"/><Default ');
+  let out = new XMLSerializer().serializeToString(doc);
+  if (!out.startsWith('<?xml')) out = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + out;
+  zip.file('word/document.xml', out);
+  zip.file('word/_rels/document.xml.rels', rels);
+  zip.file('[Content_Types].xml', types);
+  const blob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+  return { blob, report };
+}
+
+/* ---------- PDF con el checklist completo ---------- */
+async function makePdf(form, insp, photoStore, title) {
+  const pdf = new jspdf.jsPDF({ unit: 'mm', format: 'a4' });
+  const clean = s => String(s || '').replace(/≥/g, '>=').replace(/≤/g, '<=').replace(/[“”]/g, '"').replace(/[‘’]/g, "'").replace(/[–—]/g, '-').replace(/[^\x20-\xff\n]/g, '');
+  pdf.setFontSize(14); pdf.text(clean(form.name + ' - Checklist completo'), 12, 14);
+  pdf.setFontSize(10); pdf.text(clean(title), 12, 20);
+  const table = (opts) => { pdf.autoTable(Object.assign({ styles: { fontSize: 8, cellPadding: 1.5 }, headStyles: { fillColor: [31, 78, 140] }, margin: { left: 12, right: 12 } }, opts)); return pdf.lastAutoTable.finalY; };
+  let y = table({ startY: 24, head: [['Dato', 'Valor']], body: form.fields.map(f => [clean(f.group + ' / ' + f.label), clean(insp.data[f.id] || f.def)]), columnStyles: { 0: { cellWidth: 80 } } });
+  const photos = [];
+  for (const s of form.sections) {
+    const body = s.items.map(it => {
+      const a = insp.answers[it.id] || {};
+      (a.photos || []).forEach(id => photos.push({ id, label: it.code + ' - ' + s.name }));
+      return [clean(it.code), clean(it.text), a.v || '-', clean(a.obs)];
+    });
+    y = table({ startY: y + 5, head: [[{ content: clean(s.name), colSpan: 4 }], ['Punto', 'Pregunta', 'Resp.', 'Observación']], body, columnStyles: { 0: { cellWidth: 20 }, 2: { cellWidth: 12, halign: 'center' }, 3: { cellWidth: 55 } } });
+  }
+  const gen = insp.general.filter(g => g.text.trim() || g.photos.length);
+  if (gen.length) table({ startY: y + 5, head: [['N°', 'Observaciones generales']], body: gen.map((g, i) => { g.photos.forEach(id => photos.push({ id, label: 'Obs. general ' + (i + 1) })); return [i + 1, clean(g.text)]; }), columnStyles: { 0: { cellWidth: 12 } } });
+  for (let i = 0; i < photos.length; i++) {
+    if (i % 6 === 0) pdf.addPage();
+    const ph = await photoStore(photos[i].id);
+    if (!ph) continue;
+    const x = 12 + (i % 2) * 95, top = 12 + Math.floor((i % 6) / 2) * 93;
+    const s = Math.min(90 / ph.w, 82 / ph.h);
+    pdf.addImage(new Uint8Array(await ph.blob.arrayBuffer()), 'JPEG', x, top, ph.w * s, ph.h * s);
+    pdf.setFontSize(8); pdf.text(clean(photos[i].label), x, top + 87);
+  }
+  return pdf.output('blob');
+}

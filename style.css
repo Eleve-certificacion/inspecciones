@@ -1,0 +1,22 @@
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.4 system-ui,sans-serif;background:#eef1f5;color:#1a2330;padding-bottom:84px}
+header{position:sticky;top:0;z-index:2;display:flex;align-items:center;gap:8px;background:#1f4e8c;color:#fff;padding:10px 14px}
+h1{font-size:18px;margin:0;flex:1}h2{font-size:15px;margin:20px 0 6px;text-transform:uppercase;color:#1f4e8c}
+.net{font-size:12px}main{max-width:720px;margin:auto;padding:12px}
+input,select,textarea{display:block;width:100%;font:inherit;padding:11px;margin:4px 0 8px;border:1px solid #bcc5d1;border-radius:8px;background:#fff}
+button{font:inherit;font-weight:600;border:0;border-radius:8px;padding:12px 16px;background:#1f4e8c;color:#fff;margin:4px 0;cursor:pointer}
+button.sec{background:#dbe3ee;color:#1a2330}button.danger{background:#f6dcdc;color:#8c1f1f}button.ghost{background:transparent;font-size:24px;padding:0 8px}button:disabled{opacity:.35}
+.row{display:flex;flex-wrap:wrap;gap:8px}.row button{flex:1}
+.card,details{background:#fff;border-radius:10px;padding:12px;margin:10px 0;box-shadow:0 1px 2px #0002}
+summary{font-weight:600;cursor:pointer}.muted{color:#5c6878;font-size:13px;word-break:break-word}
+.tag{font-size:12px;padding:2px 8px;border-radius:99px;background:#ddd}.tag.on{background:#cfeeda}
+.yn{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px}
+.yn button{background:#e6eaf0;color:#1a2330;padding:18px 0;font-size:18px}
+.yn button.sel{color:#fff}.yn .SI{background:#1e7a43}.yn .NO{background:#b3261e}.yn .NA{background:#596372}
+.check{display:flex;gap:8px;align-items:center}.check input{width:22px;height:22px}
+.edit{display:grid;grid-template-columns:90px 1fr 48px;gap:6px;align-items:start;border-top:1px solid #eee;padding-top:6px}
+.thumbs{display:flex;flex-wrap:wrap;gap:8px}figure{margin:0;position:relative}figure img{width:104px;height:104px;object-fit:cover;border-radius:8px}figure button{position:absolute;top:0;right:0;padding:4px 9px}
+.hit{display:block;width:100%;text-align:left;background:#fff;color:#1a2330;font-weight:400;border:1px solid #bcc5d1}
+footer{position:fixed;bottom:0;left:0;right:0;display:flex;gap:10px;padding:10px;background:#fff;border-top:1px solid #ccd}footer button{flex:1}
+#result button{display:block;width:100%}
+#toast{position:fixed;left:12px;right:12px;bottom:92px;background:#1a2330;color:#fff;padding:12px;border-radius:8px;opacity:0;pointer-events:none;transition:.2s}#toast.show{opacity:1}
