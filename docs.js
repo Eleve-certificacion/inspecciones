@@ -103,7 +103,7 @@ async function readTemplateFields(buffer) {
   const tags = new Set();
   const full = all(doc, 'p').map(p => Array.from(p.getElementsByTagNameNS(W, 't')).map(x => x.textContent).join('')).join('\n');
   (full.match(/\{\{[^{}]+\}\}/g) || []).forEach(m => tags.add(m.slice(2, -2).trim()));
-  tags.forEach(tag => { if (!/^\d/.test(tag) && !fields.some(f => f.label === tag)) fields.push({ id: 'Etiquetas / ' + tag, group: 'Etiquetas', label: tag, type: 'text', options: [], def: '' }); });
+  tags.forEach(tag => { if (!/^(\d|OBS\s)/i.test(tag) && !fields.some(f => f.label === tag)) fields.push({ id: 'Etiquetas / ' + tag, group: 'Etiquetas', label: tag, type: 'text', options: [], def: '' }); });
   return fields;
 }
 
@@ -159,23 +159,30 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
   const tables = kids(body, 'tbl');
   const report = { placed: 0, unplaced: [] };
 
-  async function picture(photoId, maxW) {
+  /* Foto completa (sin deformar ni recortar) dentro de un lienzo de proporción 7 x 4,45 */
+  async function mailJpeg(ph) {
+    const bmp = await createImageBitmap(ph.blob);
+    const cv = document.createElement('canvas');
+    cv.width = 397; cv.height = 252;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+    g.imageSmoothingQuality = 'high';
+    const s = Math.min(cv.width / bmp.width, cv.height / bmp.height);
+    const w = bmp.width * s, h = bmp.height * s;
+    g.drawImage(bmp, (cv.width - w) / 2, (cv.height - h) / 2, w, h);
+    const blob = await new Promise(ok => cv.toBlob(ok, 'image/jpeg', 0.75));
+    return blob.arrayBuffer();
+  }
+  async function picture(photoId) {
     const ph = await photoStore(photoId);
     if (!ph) return null;
     const n = ++imgN, rid = 'rIdInsp' + n;
-    zip.file('word/media/insp_' + n + '.jpg', await ph.blob.arrayBuffer());
+    zip.file('word/media/insp_' + n + '.jpg', await mailJpeg(ph));
     rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/insp_${n}.jpg"/></Relationships>`);
-    let cx = maxW, cy = Math.round(cx * ph.h / ph.w);
-    const maxH = 2520000;
-    if (cy > maxH) { cy = maxH; cx = Math.round(cy * ph.w / ph.h); }
-    const xml = `<w:p xmlns:w="${W}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:pPr><w:spacing w:before="40" w:after="40"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${9000 + n}" name="Foto ${n}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${9000 + n}" name="insp_${n}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
+    const cx = 2520000, cy = 1602000; /* 7,00 cm x 4,45 cm */
+    const xml = `<w:p xmlns:w="${W}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:pPr><w:spacing w:before="160" w:after="160" w:line="240" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${9000 + n}" name="Foto ${n}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${9000 + n}" name="insp_${n}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
     return doc.importNode(parseXml(xml).documentElement, true);
   }
-  const cellWidth = tc => {
-    const w = all(tc, 'tcW')[0];
-    const dxa = w ? +(w.getAttribute('w:w') || 0) : 0;
-    return Math.min(Math.max((dxa || 3800) * 635 - 160000, 900000), 3400000);
-  };
   const fontOf = tr => {
     const r = all(tr, 'rPr').find(x => x.parentNode.localName === 'r');
     const out = el(doc, 'rPr');
@@ -187,7 +194,7 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
     if (!existing && !all(tc, 'drawing').length) kids(tc, 'p').forEach(p => tc.removeChild(p));
     for (const e of entries) {
       tc.appendChild(makeP(doc, e.text, rPr));
-      for (const id of e.photos) { const p = await picture(id, cellWidth(tc)); if (p) tc.appendChild(p); }
+      for (const id of e.photos) { const p = await picture(id); if (p) tc.appendChild(p); }
     }
     if (!kids(tc, 'p').length) tc.appendChild(el(doc, 'p'));
   }
@@ -257,24 +264,45 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
   for (const p of all(doc, 'p')) {
     const s = Array.from(p.getElementsByTagNameNS(W, 't')).map(t => t.textContent).join('');
     const m = s.match(/\{\{\s*([^{}]+?)\s*\}\}/);
-    if (!m) continue;
+    if (!m || /^OBS\s/i.test(m[1])) continue;
     const hits = noItems.filter(x => x.key === normKey(m[1]));
     if (!hits.length && !allKeys.has(normKey(m[1]))) continue;
     setParagraph(doc, p, s.replace(m[0], hits.map(h => h.entry.text).join('\n')));
     let after = p;
     for (const h of hits) {
-      for (const id of h.entry.photos) { const pic = await picture(id, 2600000); if (pic) { after.parentNode.insertBefore(pic, after.nextSibling); after = pic; } }
+      for (const id of h.entry.photos) { const pic = await picture(id); if (pic) { after.parentNode.insertBefore(pic, after.nextSibling); after = pic; } }
       if (!done.has(h)) { done.add(h); report.placed++; }
     }
     let row = p; while (row && row.localName !== 'tr') row = row.parentNode;
     if (row && hits.length) filledRows.add(row);
   }
 
-  /* 3. Observaciones generales (+ puntos NO que no existen en la plantilla) */
+  /* 3. Observaciones por módulo, generales, y puntos NO que no existen en la plantilla */
   const rest = noItems.filter(x => !done.has(x));
   report.unplaced = rest.map(x => x.it.code || x.it.text);
-  const general = rest.map(x => ({ text: `Punto ${x.it.code} (${x.sec.name}): ${x.entry.text}`, photos: x.entry.photos }))
-    .concat(insp.general.filter(g => g.text.trim() || g.photos.length).map(g => ({ text: g.text.trim(), photos: g.photos })));
+  const filled = list => (list || []).filter(g => g.text.trim() || g.photos.length).map(g => ({ text: g.text.trim(), photos: g.photos }));
+  const general = [];
+  let number = 0;
+  for (const sec of form.sections) {
+    const list = rest.filter(x => x.sec === sec).map(x => ({ text: `Punto ${x.it.code}: ${x.entry.text}`, photos: x.entry.photos }));
+    const own = filled(insp.modGeneral?.[sec.id]);
+    /* Una etiqueta {{OBS Cabina}} en la plantilla decide dónde va ese módulo */
+    const tag = all(doc, 'p').find(p => {
+      const m = Array.from(p.getElementsByTagNameNS(W, 't')).map(t => t.textContent).join('').trim().match(/^\{\{\s*OBS\s+(.+?)\s*\}\}$/i);
+      return m && norm(m[1]) === norm(sec.name);
+    });
+    if (tag) {
+      for (const g of own) {
+        tag.parentNode.insertBefore(makeP(doc, g.text), tag);
+        for (const id of g.photos) { const p = await picture(id); if (p) tag.parentNode.insertBefore(p, tag); }
+      }
+      if (tag.parentNode.localName === 'tc' && kids(tag.parentNode, 'p').length === 1) tag.parentNode.appendChild(el(doc, 'p'));
+      tag.parentNode.removeChild(tag);
+    } else list.push(...own);
+    if (list.length) general.push({ title: sec.name }, ...list.map(g => Object.assign(g, { n: ++number })));
+  }
+  const last = filled(insp.general);
+  if (last.length) general.push({ title: 'GENERALES' }, ...last.map(g => Object.assign(g, { n: ++number })));
   let obsDone = false;
   for (const t of tables) {
     const rows = kids(t, 'tr');
@@ -288,7 +316,26 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
     for (let i = 0; i < general.length; i++) {
       const tr = model.cloneNode(true), c = kids(tr, 'tc'), rPr = fontOf(rows[h - 1] || rows[h]);
       t.insertBefore(tr, end);
-      setCell(doc, c[0], String(i + 1));
+      if (general[i].title) {
+        /* Fila de título que separa cada módulo */
+        setCell(doc, c[0], '');
+        const span = kids(tr, 'tc').reduce((n, tc) => n + +(all(tc, 'gridSpan')[0]?.getAttribute('w:val') || 1), 0);
+        const width = kids(tr, 'tc').reduce((n, tc) => n + +(all(tc, 'tcW')[0]?.getAttribute('w:w') || 0), 0);
+        const tc = c[0], tcPr = kids(tc, 'tcPr')[0] || tc.insertBefore(el(doc, 'tcPr'), tc.firstChild);
+        Array.from(tcPr.children).filter(x => ['gridSpan', 'tcW'].includes(x.localName)).forEach(x => tcPr.removeChild(x));
+        tcPr.insertBefore(el(doc, 'gridSpan', { val: String(span) }), tcPr.firstChild);
+        tcPr.insertBefore(el(doc, 'tcW', { w: String(width), type: 'dxa' }), tcPr.firstChild);
+        c.slice(1).forEach(x => tr.removeChild(x));
+        const bold = rPr.cloneNode(true); /* <w:b> va justo después de la fuente */
+        bold.insertBefore(el(doc, 'b'), Array.from(bold.children).find(x => x.localName !== 'rFonts') || null);
+        kids(tc, 'p').forEach(p => tc.removeChild(p));
+        const p = makeP(doc, general[i].title, bold, 'center');
+        kids(p, 'pPr')[0].insertBefore(el(doc, 'keepNext'), kids(p, 'pPr')[0].firstChild);
+        tc.appendChild(p);
+        noSplit(tr);
+        continue;
+      }
+      setCell(doc, c[0], String(general[i].n));
       await writeCell(c[1], [{ text: general[i].text, photos: [] }], rPr);
       await writeCell(c[2], [{ text: '', photos: general[i].photos }], rPr);
       noSplit(tr);
@@ -301,8 +348,8 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
     const sect = kids(body, 'sectPr')[0];
     body.insertBefore(makeP(doc, 'OBSERVACIONES GENERALES'), sect);
     for (const g of general) {
-      body.insertBefore(makeP(doc, g.text), sect);
-      for (const id of g.photos) { const p = await picture(id, 3000000); if (p) body.insertBefore(p, sect); }
+      body.insertBefore(makeP(doc, g.title || g.text), sect);
+      for (const id of g.photos || []) { const p = await picture(id); if (p) body.insertBefore(p, sect); }
     }
   }
 
@@ -358,6 +405,8 @@ async function makePdf(form, insp, photoStore, title) {
       return [clean(it.code), clean(it.text), a.v || '-', clean(a.obs)];
     });
     y = table({ startY: y + 5, head: [[{ content: clean(s.name), colSpan: 4 }], ['Punto', 'Pregunta', 'Resp.', 'Observación']], body, columnStyles: { 0: { cellWidth: 20 }, 2: { cellWidth: 12, halign: 'center' }, 3: { cellWidth: 55 } } });
+    const own = (insp.modGeneral?.[s.id] || []).filter(g => g.text.trim() || g.photos.length);
+    if (own.length) y = table({ startY: y + 2, head: [['N°', clean('Observaciones generales - ' + s.name)]], body: own.map((g, i) => { g.photos.forEach(id => photos.push({ id, label: s.name + ' obs. ' + (i + 1) })); return [i + 1, clean(g.text)]; }), columnStyles: { 0: { cellWidth: 12 } } });
   }
   const gen = insp.general.filter(g => g.text.trim() || g.photos.length);
   if (gen.length) table({ startY: y + 5, head: [['N°', 'Observaciones generales']], body: gen.map((g, i) => { g.photos.forEach(id => photos.push({ id, label: 'Obs. general ' + (i + 1) })); return [i + 1, clean(g.text)]; }), columnStyles: { 0: { cellWidth: 12 } } });
