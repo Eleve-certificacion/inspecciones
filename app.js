@@ -73,6 +73,7 @@ async function viewHome() {
   /* Las inspecciones anteriores a los usuarios no tienen dueño: quedan visibles hasta que alguien las abra */
   const insps = (await DB.all('insp')).filter(i => admin || !i.userId || i.userId === Auth.user.id).sort((a, b) => b.updated - a.updated);
   const owner = i => i.userId ? users.find(u => u.id === i.userId)?.name || 'usuario eliminado' : 'sin asignar';
+  const hist = (await Hist.list()).filter(h => admin || !h.userId || h.userId === Auth.user.id).sort((a, b) => b.date - a.date);
   const sync = !queue.length ? 'Sin archivos pendientes' : `${queue.length} archivos pendientes` + (Dbx.connected ? ' · se suben al haber internet' : ' · guardados en este equipo');
   const q = (view.q || '').toLowerCase();
   $('#app').innerHTML = header('Formularios') + `<main>
@@ -87,6 +88,9 @@ async function viewHome() {
   ${insps.length ? '<h2>Inspecciones guardadas</h2>' : ''}
   ${insps.map(i => `<div class="card"><b>${esc(i.title || 'Sin nombre de edificio')}</b><div class="muted">${esc(forms.find(f => f.id === i.formId)?.name)} · ${new Date(i.updated).toLocaleString('es-CL')}${admin ? ' · ' + esc(owner(i)) : ''}</div>
     <div class="row"><button data-a="resume" data-id="${i.id}">Continuar</button>${admin ? `<button class="danger" data-a="delInsp" data-id="${i.id}">Borrar</button>` : ''}</div></div>`).join('')}
+  ${hist.length ? '<h2>Ya subidas a Dropbox</h2><p class="muted">Las fotos y datos pesados se borraron de este equipo; quedan en Dropbox.</p>' : ''}
+  ${hist.map(h => `<div class="card"><b>${esc(h.building)}</b><div class="muted">${new Date(h.date).toLocaleDateString('es-CL')} · ${esc(h.norma)}${admin ? ' · ' + esc(owner(h)) : ''}</div>
+    <div class="row"><a class="btn" href="${esc(Dbx.webLink(h.folder))}" target="_blank" rel="noopener">Abrir carpeta en Dropbox</a>${admin ? `<button class="danger" data-a="histDel" data-id="${h.id}">Quitar</button>` : ''}</div></div>`).join('')}
   </main>`;
   $('#q').oninput = async e => { view.q = e.target.value; const pos = e.target.selectionStart; await viewHome(); $('#q').focus(); $('#q').setSelectionRange(pos, pos); };
 }
@@ -186,6 +190,7 @@ async function viewFill() {
   let h = '';
   if (p === 0) {
     let g = '';
+    h += '<p class="muted">Los datos generales son opcionales: puedes avanzar y completarlos después.</p>';
     for (const f of form.fields) {
       if (f.group !== g) { g = f.group; h += `<h2>${esc(g)}</h2>`; }
       const v = insp.data[f.id] || '';
@@ -209,7 +214,7 @@ async function viewFill() {
     const items = form.sections.flatMap(s => s.items), count = v => items.filter(it => insp.answers[it.id]?.v === v).length;
     const pend = items.length - count('SI') - count('NO') - count('N/A');
     h = `<div class="card">SI: ${count('SI')} · <b>NO: ${count('NO')}</b> · N/A: ${count('N/A')} · Sin responder: ${pend}</div>
-    <label class="check"><input type="checkbox" id="onlyNo" checked> En el Word dejar solo los puntos con NO</label>
+    <label class="check"><input type="checkbox" id="onlyNo" checked> En el Word dejar solo los puntos con NO (siempre quedan los puntos fijos y cada módulo sin observaciones figura como “Sin Observaciones.”)</label>
     <button data-a="generate">Generar informe (Word + PDF)</button><div id="result"></div>`;
   }
   $('#app').innerHTML = header(pages[p], true) + `<main>
@@ -266,14 +271,15 @@ async function generate() {
   const { form, insp } = view, onlyNo = $('#onlyNo').checked, out = $('#result');
   const missing = missingNo(form, insp);
   if (missing.length) return blockOn(missing);
-  if (!titleOf(form, insp)) return toast('Escribe el nombre del Edificio en Datos generales');
   out.textContent = 'Generando...';
   try {
     await saveChain;
+    insp.generated = null; await saveInsp();   /* mientras se arma la cola, el equipo no debe limpiar esta inspección */
     const safe = s => s.replace(/[\\/:*?"<>|]/g, '-').trim().replace(/\.+$/, '');
-    const building = safe(titleOf(form, insp));
     const d = new Date(insp.created), pad = n => String(n).padStart(2, '0');
     const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
+    /* El nombre del edificio es opcional: sin él, la carpeta lleva la fecha para no mezclar inspecciones */
+    const building = safe(titleOf(form, insp)) || `Sin nombre de edificio ${stamp}`;
     const base = `${building} ${safe(form.name)} ${stamp}`;
     const files = [[`Checklist ${base}.pdf`, await makePdf(form, insp, photo, building + ' - ' + stamp.slice(0, 10))]];
     let note = '';
@@ -281,16 +287,20 @@ async function generate() {
       const { blob, report } = await fillDocx(form.template, form, insp, photo, { onlyNo });
       files.unshift([`Informe ${base}.docx`, blob]);
       if (report.unplaced.length) note = `Puntos que no existen en la plantilla (quedaron en Observaciones generales): ${report.unplaced.join(', ')}`;
+      if (report.fixedMissing.length) note += (note ? ' · ' : '') + `Puntos fijos que no están en la plantilla: ${report.fixedMissing.join(', ')}`;
+      if (!titleOf(form, insp)) note += (note ? ' · ' : '') + 'Falta el nombre del edificio (puedes completarlo después).';
     } else note = 'Este formulario no tiene plantilla Word.';
-    for (const [name, blob] of files) await DB.put('outbox', { id: `/${building}/${name}`, blob, userId: insp.userId });
+    for (const [name, blob] of files) await DB.put('outbox', { id: `/${building}/${name}`, blob, userId: insp.userId, inspId: insp.id });
     const ids = [];
     form.sections.forEach(s => s.items.forEach(it => { const a = insp.answers[it.id]; (a?.photos || []).forEach((id, n) => ids.push([id, `${it.code || 'item'}_${n + 1}`])); }));
     insp.general.forEach((g, i) => g.photos.forEach((id, n) => ids.push([id, `general${i + 1}_${n + 1}`])));
     form.sections.forEach(s => (insp.modGeneral?.[s.id] || []).forEach((g, i) => g.photos.forEach((id, n) => ids.push([id, `${s.name} obs${i + 1}_${n + 1}`]))));
-    for (const [id, label] of ids) { const ph = await photo(id); if (ph) await DB.put('outbox', { id: `/${building}/Fotos ${stamp}/${safe(label)}_${id.slice(-4)}.jpg`, blob: ph.blob, userId: insp.userId }); }
+    for (const [id, label] of ids) { const ph = await photo(id); if (ph) await DB.put('outbox', { id: `/${building}/Fotos ${stamp}/${safe(label)}_${id.slice(-4)}.jpg`, blob: ph.blob, userId: insp.userId, inspId: insp.id }); }
+    insp.generated = { form: form.name, folder: '/' + building, at: Date.now() };
+    await saveInsp();
     viewFill.files = files;
     out.innerHTML = files.map((f, i) => `<button class="sec" data-a="dl" data-i="${i}">⬇ Descargar ${esc(f[0])}</button>`).join('') +
-      `<p class="muted">${esc(note)}</p><p class="muted">${Dbx.connected ? 'Se subirá a Dropbox cuando haya internet.' : 'Dropbox no está conectado: los archivos quedan en cola en este equipo.'}</p>`;
+      `<p class="muted">${esc(note)}</p><p class="muted">${Dbx.connected ? 'Se subirá a Dropbox cuando haya internet. Al confirmarse la subida completa, las fotos y datos de esta inspección se borran del teléfono y queda un enlace en el historial.' : 'Dropbox no está conectado: los archivos quedan en cola en este equipo.'}</p>`;
     Dbx.flush();
   } catch (e) { console.error(e); out.textContent = 'Error: ' + e.message; }
 }
@@ -303,8 +313,10 @@ async function viewSettings() {
   <label>App key<input id="key" value="${esc(Dbx.key)}"></label>
   <button data-a="dbxConnect">Conectar Dropbox</button>${Dbx.connected ? '<button class="danger" data-a="dbxOff">Desconectar</button>' : ''}
   <p class="muted">Redirect URI que debes copiar en Dropbox:<br><b>${esc(Dbx.redirect())}</b></p>
+  <label>Prefijo para abrir carpetas en Dropbox web (solo si tu app es “App folder”, ej. /Apps/NombreApp)<input id="webPrefix" value="${esc(localStorage.getItem('dbxWebPrefix') || '')}" placeholder="vacío si la app tiene acceso a todo Dropbox"></label>
   <h2>Pendientes de subir: ${queue.length}</h2><button class="sec" data-a="sync">Subir ahora</button>
   <ul>${queue.map(f => `<li class="muted">${esc(f.id)}</li>`).join('')}</ul></main>`;
+  $('#webPrefix').onchange = e => { localStorage.setItem('dbxWebPrefix', e.target.value.trim()); toast('Prefijo guardado'); };
 }
 
 /* ---------- Acceso y administración ---------- */
@@ -349,7 +361,7 @@ const toB64 = buf => new Promise(ok => { const r = new FileReader(); r.onload = 
 const fromB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
 
 /* ---------- Acciones ---------- */
-const ADMIN_ACTIONS = ['settings', 'config', 'create', 'importCfg', 'exportCfg', 'excel', 'template', 'lists', 'delForm', 'addSec', 'delSec', 'up', 'addItem', 'delItem', 'delInsp', 'users', 'userAdd', 'userPin', 'userDel', 'mant', 'mantImport', 'dbxConnect', 'dbxOff'];
+const ADMIN_ACTIONS = ['settings', 'config', 'create', 'importCfg', 'exportCfg', 'excel', 'template', 'lists', 'delForm', 'addSec', 'delSec', 'up', 'addItem', 'delItem', 'delInsp', 'users', 'userAdd', 'userPin', 'userDel', 'mant', 'mantImport', 'dbxConnect', 'dbxOff', 'histDel'];
 const actions = {
   home: () => go({ name: 'home' }),
   logout: () => { Auth.remember(null); view = { name: 'home' }; render(); },
@@ -390,6 +402,7 @@ const actions = {
     const name = prompt('Nombre de la norma (ej. NCh 440/1:2014)');
     if (!name) return;
     const f = { id: uid(), name, active: true, sections: [], fields: [], template: null };
+    ensureCommonFields(f);
     await DB.put('forms', f);
     go({ name: 'config', id: f.id });
   },
@@ -401,7 +414,7 @@ const actions = {
     if (f.template) f.template = fromB64(f.template);
     if (f.mantenedoras?.length) await Mant.store(f.mantenedoras);
     delete f.mantenedoras;
-    orderForm(f);
+    orderForm(f); ensureCommonFields(f);
     await DB.put('forms', f); toast('Configuración importada'); render();
   },
   async exportCfg() {
@@ -450,6 +463,7 @@ const actions = {
     for (const id of inspPhotos(i)) await DB.del('photos', id);
     await DB.del('insp', i.id); render();
   },
+  async histDel(b) { if (confirm('¿Quitar esta línea del historial? Los archivos siguen en Dropbox.')) { await Hist.del(b.dataset.id); render(); } },
   prev: () => turnTo(view.page - 1),
   next: () => turnTo(view.page + 1),
   async jumpItem(b) {
@@ -502,6 +516,9 @@ document.addEventListener('input', e => {
   saveInsp();
 });
 document.addEventListener('change', e => { if (e.target.dataset.e) editConfig(e); });
+document.addEventListener('inspdone', e => {
+  if (view.insp?.id === e.detail) { view = { name: 'home' }; toast('Inspección subida a Dropbox y liberada del teléfono ✔'); }
+});
 document.addEventListener('queue', () => { if (view.name === 'settings' || view.name === 'home') render(); });
 window.addEventListener('online', () => Dbx.flush());
 
@@ -510,7 +527,7 @@ window.addEventListener('online', () => Dbx.flush());
   navigator.storage?.persist?.();
   await Mant.load();
   /* Aplica una sola vez el nuevo orden de módulos a los formularios ya guardados */
-  for (const f of await DB.all('forms')) if (orderForm(f)) await DB.put('forms', f);
+  for (const f of await DB.all('forms')) if (orderForm(f) | ensureCommonFields(f)) await DB.put('forms', f);
   Auth.restore();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
   try { if (await Dbx.finishLogin()) toast('Dropbox conectado ✔'); } catch (e) { toast(e.message); }

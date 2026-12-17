@@ -10,8 +10,42 @@ const textOf = n => kids(n, 'p').map(p => Array.from(p.getElementsByTagNameNS(W,
 function normKey(s) {
   let k = String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
     .replace(/\s+/g, '').replace(/,/g, '.').replace(/\.+$/, '');
-  k = k.replace(/^sis(?=\d)/, '').replace(/^inclusion([a-z])$/, 'numeral3letra$1');
+  k = k.replace(/^sis(?=\d)/, '').replace(/^inclusion([a-z])$/, 'numeral3letra$1').replace(/^num\.?(?=\d)/, 'numeral');
   return k;
+}
+
+/* ---------- Reglas fijas por norma ---------- */
+/* Puntos que SIEMPRE van en el Word, tengan o no observación (llevan el texto de la empresa mantenedora de la plantilla).
+   Se toman de form.fixed si existe; si no, de esta tabla según el nombre de la norma. */
+const FIXED_POINTS = [
+  [/(^|\D)3395(\D|$)/, ['6.1.5', '7.8.1.1', '7.9.1', '10.3.2.2']],
+  [/(^|\D)440(\D|$)/, ['9.8.1.1', '9.9.1', '12.4.2.1', '14.2.5.1']]
+];
+const fixedPoints = form => Array.isArray(form.fixed) ? form.fixed : (FIXED_POINTS.find(([re]) => re.test(form.name || ''))?.[1] || []);
+
+/* Datos generales comunes a todas las normas. Todos son OPCIONALES: nunca bloquean el avance ni el informe. */
+const COMMON_FIELDS = [
+  ['Portada', ['Descripción', 'Equipos', 'Inspector', 'Fecha de inspección', 'Técnico de apoyo', 'Norma de revisión', 'Aprobó', 'Revisión Inspección', 'Número informe', 'Código', 'Revisión', 'Fecha Revisión']],
+  ['ANTECEDENTES GENERALES', ['Administrador', 'RUT adm.', 'Edificio', 'RUT edificio', 'Dirección', 'Equipos', 'E-mail', 'Núm. Asc']],
+  ['EMPRESA MANTENEDORA', ['Mantenedor', 'N° Registro', 'Dirección', 'RUT', 'Fecha contrato', 'Estado', 'Téc. Mant.', 'Fecha Mant.']],
+  ['CARACTERISTICAS DE LOS EQUIPOS', ['Marca', 'Uso', 'Capacidad', 'Velocidad', 'Carga', 'Recorrido', 'Suspensión', 'Paradas']],
+  ['TRACCION', ['Cant. cables', 'Diámetro cable', 'Cant. cintas', 'Dimensión cinta']],
+  ['LIMITADOR DE VELOCIDAD', ['Velocidad Nominal', 'Enclavamiento mecánico', 'Diámetro cable', 'Enclavamiento eléctrico']]
+];
+const COMMON_DEFAULTS = [
+  [/(^|\D)3395(\D|$)/, { 'Portada / Descripción': 'Informe de inspección técnica', 'Portada / Inspector': 'Eduardo López', 'Portada / Norma de revisión': 'NCh3395/1:2016', 'Portada / Aprobó': 'Eduardo López', 'Portada / Código': 'ELV PG 8.5 Form 08', 'Portada / Revisión': '1', 'Portada / Fecha Revisión': '14-10-2024' }],
+  [/(^|\D)440(\D|$)/, { 'Portada / Descripción': 'Informe de inspección técnica', 'Portada / Norma de revisión': 'NCh440/1-2014', 'Portada / Aprobó': 'Eduardo López', 'Portada / Revisión Inspección': '0', 'Portada / Código': 'ELV PG 8.5 Form 08', 'Portada / Revisión': '1', 'Portada / Fecha Revisión': '14-10-2024' }]
+];
+/* Si la norma aún no tiene datos generales (sin plantilla cargada), los crea vacíos y opcionales.
+   Con plantilla cargada los datos salen de la propia plantilla y esta función no toca nada. */
+function ensureCommonFields(form) {
+  if (form.fields && form.fields.length) return false;
+  const defs = COMMON_DEFAULTS.find(([re]) => re.test(form.name || ''))?.[1] || {};
+  form.fields = COMMON_FIELDS.flatMap(([group, labels]) => labels.map(label => {
+    const id = group + ' / ' + label;
+    return { id, group, label, type: /fecha/i.test(label) && !/revisión$/i.test(label) ? 'date' : 'text', options: [], def: defs[id] || '', optional: true };
+  }));
+  return true;
 }
 
 /* ---------- Excel ---------- */
@@ -43,7 +77,7 @@ async function readExcel(buffer, fileName) {
     const items = [];
     for (const r of rows) {
       const code = String(r[0] || '').trim(), q = String(r[1] || '').trim();
-      if (/^punto/i.test(code)) { if (!title) title = q; continue; }
+      if (/^(punto|item)$/i.test(code)) { if (!title && /^punto/i.test(code)) title = q; continue; }
       if (!q) continue;
       items.push({ id: uid(), code, text: q });
     }
@@ -159,27 +193,33 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
   const tables = kids(body, 'tbl');
   const report = { placed: 0, unplaced: [] };
 
-  /* Foto completa (sin deformar ni recortar) dentro de un lienzo de proporción 7 x 4,45 */
-  async function mailJpeg(ph) {
-    const bmp = await createImageBitmap(ph.blob);
+  /* Cada foto conserva su proporción y su orientación (vertical u horizontal): se escala para caber en un
+     recuadro de 7,0 x 7,4 cm y el tamaño en el Word es exactamente el de la imagen, así que no hay franjas
+     blancas ni deformación. Se reduce a ~200 ppp para que el .docx pese poco. */
+  const FOTO_MAX_CM = { w: 7.0, h: 7.4 }, EMU_CM = 360000, FOTO_PPP = 200;
+  async function photoJpeg(ph) {
+    const bmp = await createImageBitmap(ph.blob, { imageOrientation: 'from-image' });
+    const sw = bmp.width, sh = bmp.height;
+    const k = Math.min(FOTO_MAX_CM.w / sw, FOTO_MAX_CM.h / sh);            /* cm por píxel de la foto */
+    const px = Math.min(1, FOTO_PPP / 2.54 * k);                            /* factor de reducción (nunca amplía) */
     const cv = document.createElement('canvas');
-    cv.width = 397; cv.height = 252;
+    cv.width = Math.max(1, Math.round(sw * px)); cv.height = Math.max(1, Math.round(sh * px));
     const g = cv.getContext('2d');
-    g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
     g.imageSmoothingQuality = 'high';
-    const s = Math.min(cv.width / bmp.width, cv.height / bmp.height);
-    const w = bmp.width * s, h = bmp.height * s;
-    g.drawImage(bmp, (cv.width - w) / 2, (cv.height - h) / 2, w, h);
-    const blob = await new Promise(ok => cv.toBlob(ok, 'image/jpeg', 0.75));
-    return blob.arrayBuffer();
+    g.drawImage(bmp, 0, 0, cv.width, cv.height);
+    bmp.close && bmp.close();
+    const blob = await new Promise(ok => cv.toBlob(ok, 'image/jpeg', 0.8));
+    /* El tamaño en Word sale de la proporción real del lienzo exportado */
+    const wCm = Math.min(FOTO_MAX_CM.w, FOTO_MAX_CM.h * cv.width / cv.height), hCm = wCm * cv.height / cv.width;
+    return { data: await blob.arrayBuffer(), cx: Math.round(wCm * EMU_CM), cy: Math.round(hCm * EMU_CM) };
   }
   async function picture(photoId) {
     const ph = await photoStore(photoId);
     if (!ph) return null;
     const n = ++imgN, rid = 'rIdInsp' + n;
-    zip.file('word/media/insp_' + n + '.jpg', await mailJpeg(ph));
+    const { data, cx, cy } = await photoJpeg(ph);
+    zip.file('word/media/insp_' + n + '.jpg', data);
     rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/insp_${n}.jpg"/></Relationships>`);
-    const cx = 2520000, cy = 1602000; /* 7,00 cm x 4,45 cm */
     const xml = `<w:p xmlns:w="${W}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:pPr><w:spacing w:before="160" w:after="160" w:line="240" w:lineRule="auto"/><w:ind w:left="0" w:right="0" w:firstLine="0"/><w:jc w:val="center"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${9000 + n}" name="Foto ${n}"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="${9000 + n}" name="insp_${n}.jpg"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
     return doc.importNode(parseXml(xml).documentElement, true);
   }
@@ -208,14 +248,17 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
     if (tc) setCell(doc, tc, show(f));
   }
   const find = re => { const f = form.fields.find(x => re.test(x.id) && val(x)); return f ? val(f) : ''; };
+  /* Textos de la portada que se reemplazan (cada plantilla de norma usa los suyos; se comparan sin importar mayúsculas ni espacios dobles) */
+  const edificio = find(/\/ Edificio$/i), direccion = find(/GENERALES \/ Dirección$/i), equipos = find(/\/ Equipos$/i) && 'Ascensores ' + find(/\/ Equipos$/i);
   const cover = {
-    'Nombre Edificio': find(/\/ Edificio$/i),
-    'Dirección, Comuna, Ciudad': find(/GENERALES \/ Dirección$/i),
-    'Ascensores XXA y XXA': find(/\/ Equipos$/i) && 'Ascensores ' + find(/\/ Equipos$/i)
+    'nombre edificio': edificio, 'comunidad edificio': edificio,
+    'dirección, comuna, ciudad': direccion, 'ciudad, comuna': direccion,
+    'ascensores xxa y xxa': equipos, 'ascensores 00 y 00': equipos
   };
+  const coverKey = s => s.trim().replace(/\s+/g, ' ').toLowerCase();
   all(doc, 'p').forEach(p => {
     const s = Array.from(p.getElementsByTagNameNS(W, 't')).map(t => t.textContent).join('');
-    if (cover[s.trim()]) { setParagraph(doc, p, cover[s.trim()]); return; }
+    if (cover[coverKey(s)]) { setParagraph(doc, p, cover[coverKey(s)]); return; }
     if (s.includes('{{')) {
       const out = s.replace(/\{\{([^{}]+)\}\}/g, (m, k) => {
         const f = form.fields.find(x => x.label === k.trim());
@@ -247,11 +290,12 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
   };
   const done = new Set(), filledRows = new Set();
   if (pointsTable) {
+    let zoneTitle = '';
     for (const tr of kids(pointsTable, 'tr')) {
       const c = kids(tr, 'tc');
-      if (c.length < 3) continue;
+      if (c.length < 3) { if (c.length === 1 && textOf(c[0])) zoneTitle = textOf(c[0]); continue; }
       const k = normKey(textOf(c[0]));
-      const hits = noItems.filter(x => x.key && x.key === k && !done.has(x));
+      const hits = noItems.filter(x => x.key && x.key === k && !done.has(x) && (!x.it.zone || new RegExp(x.it.zone, 'i').test(zoneTitle)));
       if (!hits.length) continue;
       await writeCell(c[c.length - 1], hits.map(h => h.entry), fontOf(c[1]));
       noSplit(tr);
@@ -353,30 +397,61 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
     }
   }
 
-  /* 4. Dejar solo los puntos con NO */
-  if (opts.onlyNo && pointsTable) {
+  /* 4. Puntos del informe.
+     - Con "solo NO": quedan los puntos con NO y los puntos fijos de la norma.
+     - Un módulo (Punto N) que se queda sin ningún punto NO se mantiene con su encabezado y una fila "Sin Observaciones."
+     - Las filas "Sin Observaciones." que traiga la plantilla se reemplazan por las que corresponden. */
+  report.fixedMissing = [];
+  if (pointsTable) {
     const rows = kids(pointsTable, 'tr');
-    const isHeader = tr => { const c = kids(tr, 'tc'); return c.length >= 3 && /GENERALIDADES/i.test(textOf(c[1])); };
-    const isItem = tr => { const c = kids(tr, 'tc'); return c.length >= 3 && /^(\d+([.,]\d+)+|numeral)/i.test(textOf(c[0])); };
-    const remove = new Set();
+    const cellsOf = tr => kids(tr, 'tc');
+    const isHeader = tr => { const c = cellsOf(tr); return c.length >= 3 && /GENERALIDADES/i.test(textOf(c[1])); };
+    const isSinObs = tr => { const c = cellsOf(tr); return c.length >= 3 && /^sin observaciones\.?$/i.test(textOf(c[1]).trim()); };
+    const isItem = tr => {
+      const c = cellsOf(tr);
+      if (c.length < 3 || isHeader(tr)) return false;
+      const code = textOf(c[0]);
+      return /^(\d+([.,]\d+)+|numeral|num\b)/i.test(code) || allKeys.has(normKey(code));
+    };
+    const fixedCodes = fixedPoints(form), fixedKeys = new Set(fixedCodes.map(normKey));
+    const present = new Set(rows.filter(isItem).map(r => normKey(textOf(cellsOf(r)[0]))));
+    report.fixedMissing = fixedCodes.filter(code => !present.has(normKey(code)));
+
+    const setJc = (p, val) => {
+      const pPr = kids(p, 'pPr')[0] || p.insertBefore(el(doc, 'pPr'), p.firstChild);
+      kids(pPr, 'jc').forEach(x => pPr.removeChild(x));
+      const after = ['textDirection', 'textAlignment', 'textboxTightWrap', 'outlineLvl', 'divId', 'cnfStyle', 'rPr', 'sectPr', 'pPrChange'];
+      pPr.insertBefore(el(doc, 'jc', { val }), Array.from(pPr.children).find(x => after.includes(x.localName)) || null);
+    };
+    const model = rows.find(isSinObs) || rows.find(isItem);
+    const sinObsRow = () => {
+      const tr = model.cloneNode(true), c = cellsOf(tr);
+      kids(tr, 'trPr').forEach(x => kids(x, 'cantSplit').forEach(y => x.removeChild(y)));
+      setCell(doc, c[0], ''); setCell(doc, c[1], 'Sin Observaciones.'); setCell(doc, c[2], '');
+      setJc(kids(c[1], 'p')[0], 'center');
+      return tr;
+    };
+
+    const remove = new Set(), empty = [];
     rows.forEach((tr, i) => {
       if (!isHeader(tr)) return;
-      let j = i + 1, any = false;
       const section = [];
-      while (j < rows.length && !isHeader(rows[j])) {
-        const c = kids(rows[j], 'tc');
-        if (isItem(rows[j])) { section.push(rows[j]); if (filledRows.has(rows[j])) any = true; }
-        else if (c.length >= 3 && !c.map(textOf).join('') && !all(rows[j], 'drawing').length) remove.add(rows[j]);
+      for (let j = i + 1; j < rows.length && !isHeader(rows[j]); j++) {
+        const r = rows[j], c = cellsOf(r);
+        if (isSinObs(r)) remove.add(r);
+        else if (isItem(r)) section.push(r);
+        else if (c.length >= 3 && !c.map(textOf).join('') && !all(r, 'drawing').length) remove.add(r);
         else if (c.length >= 3) break;
-        j++;
       }
-      section.forEach(r => { if (!filledRows.has(r)) remove.add(r); });
-      if (!any) {
-        remove.add(tr);
-        for (let k = i - 1; k >= 0 && kids(rows[k], 'tc').length === 1; k--) remove.add(rows[k]);
-      }
+      let kept = 0;
+      section.forEach(r => {
+        const keep = !opts.onlyNo || filledRows.has(r) || fixedKeys.has(normKey(textOf(cellsOf(r)[0])));
+        if (keep) kept++; else remove.add(r);
+      });
+      if (!kept && model) empty.push(tr);
     });
     remove.forEach(r => r.parentNode && r.parentNode.removeChild(r));
+    empty.forEach(tr => tr.parentNode.insertBefore(sinObsRow(), tr.nextSibling));
   }
 
   if (!/Extension="jpg"/i.test(types)) types = types.replace('<Default ', '<Default Extension="jpg" ContentType="image/jpeg"/><Default ');
