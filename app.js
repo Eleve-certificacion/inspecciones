@@ -60,8 +60,8 @@ let view = { name: 'home' };
 function go(v) { view = v; render(); window.scrollTo(0, 0); }
 async function render() {
   if (!Auth.user) return viewLogin();
-  if (['config', 'settings', 'users', 'mant'].includes(view.name) && !Auth.isAdmin()) view = { name: 'home' };
-  await ({ home: viewHome, config: viewConfig, fill: viewFill, settings: viewSettings, users: viewUsers, mant: viewMant }[view.name])();
+  if (['config', 'settings', 'users', 'mant', 'sync'].includes(view.name) && !Auth.isAdmin()) view = { name: 'home' };
+  await ({ home: viewHome, config: viewConfig, fill: viewFill, settings: viewSettings, users: viewUsers, mant: viewMant, sync: viewSync }[view.name])();
 }
 function header(title, back) {
   return `<header>${back ? '<button class="ghost" data-a="home">‹</button>' : ''}<h1>${esc(title)}</h1><span class="net">${navigator.onLine ? '● en línea' : '○ sin conexión'}</span></header>`;
@@ -81,7 +81,8 @@ async function viewHome() {
   <p class="muted">${navigator.onLine ? 'En línea' : 'Sin conexión'} · ${sync}</p>
   <input type="search" id="q" placeholder="Buscar formulario..." value="${esc(view.q || '')}">
   ${admin ? `<div class="row"><button data-a="create">Crear +</button><button class="sec" data-a="importCfg">Importar configuración</button><button class="sec" data-a="settings">Dropbox</button></div>
-  <div class="row"><button class="sec" data-a="users">Usuarios</button><button class="sec" data-a="mant">Mantenedoras</button></div>` : ''}
+  <div class="row"><button class="sec" data-a="users">Usuarios</button><button class="sec" data-a="mant">Mantenedoras</button></div>
+  <div class="row"><button class="sec" data-a="sync">⟳ Actualizar desde Dropbox</button></div>` : ''}
   ${forms.filter(f => (admin || f.active) && f.name.toLowerCase().includes(q)).map(f => `<div class="card"><b>${esc(f.name)}</b> <span class="tag ${f.active ? 'on' : ''}">${f.active ? 'Activo' : 'Inactivo'}</span>
     <div class="muted">${f.sections.length} secciones · ${f.sections.reduce((n, s) => n + s.items.length, 0)} ítems · ${f.template ? 'plantilla ✔' : 'sin plantilla Word'}</div>
     <div class="row">${f.active ? `<button data-a="answer" data-id="${f.id}">Responder</button>` : ''}${admin ? `<button class="sec" data-a="config" data-id="${f.id}">Configurar</button>` : ''}</div></div>`).join('') || `<p class="muted">${admin ? 'No hay formularios. Usa “Importar configuración” o “Crear +”.' : 'No hay formularios activos. Pide al administrador que cargue la configuración.'}</p>`}
@@ -317,9 +318,70 @@ async function viewSettings() {
   <button data-a="dbxConnect">Conectar Dropbox</button>${Dbx.connected ? '<button class="danger" data-a="dbxOff">Desconectar</button>' : ''}
   <p class="muted">Redirect URI que debes copiar en Dropbox:<br><b>${esc(Dbx.redirect())}</b></p>
   <label>Prefijo para abrir carpetas en Dropbox web (solo si tu app es “App folder”, ej. /Apps/NombreApp)<input id="webPrefix" value="${esc(localStorage.getItem('dbxWebPrefix') || '')}" placeholder="vacío si la app tiene acceso a todo Dropbox"></label>
+  <h2>Actualizar normas y mantenedoras</h2><button class="sec" data-a="sync">⟳ Actualizar desde Dropbox</button>
   <h2>Pendientes de subir: ${queue.length}</h2><button class="sec" data-a="sync">Subir ahora</button>
   <ul>${queue.map(f => `<li class="muted">${esc(f.id)}</li>`).join('')}</ul></main>`;
   $('#webPrefix').onchange = e => { localStorage.setItem('dbxWebPrefix', e.target.value.trim()); toast('Prefijo guardado'); };
+}
+
+/* ---------- Actualizar desde Dropbox (manual) ---------- */
+async function viewSync() {
+  const info = await Sync.info(), queue = await DB.all('outbox'), drafts = (await DB.all('insp')).filter(i => !i.generated);
+  const bN = await DB.get('meta', 'backup-normas'), bM = await DB.get('meta', 'backup-mant'), edited = await Sync.editedLocally();
+  const s = view.sync || {}, p = s.plan, busy = !!s.busy;
+  const warns = [
+    queue.length && `Hay ${queue.length} archivo(s) pendiente(s) de subir a Dropbox. Actualizar no los toca, pero conviene subirlos primero.`,
+    drafts.length && `Hay ${drafts.length} inspección(es) en curso o sin terminar de subir. Las normas que usan NO se reemplazan hasta que terminen.`,
+    edited.length && `Normas editadas en este teléfono desde la última sincronización: ${edited.join(', ')}. Si se reemplazan, esos cambios se pierden (queda respaldo).`
+  ].filter(Boolean);
+  const box = (c, t) => `<p style="border:1px solid ${c};border-radius:8px;padding:8px 10px;margin:6px 0">${t}</p>`;
+  let preview = '';
+  if (s.error) preview = box('#b42318', '⚠ ' + esc(s.error));
+  if (s.done) preview = box('#1a7f3c', '✔ Actualización terminada:<br>' + s.done.map(esc).join('<br>'));
+  if (p) {
+    const n = p.normas, m = p.mant;
+    let any = false;
+    preview += '<h2>Resumen de cambios</h2>';
+    if (n?.error) preview += box('#b42318', '⚠ Normas: ' + esc(n.error));
+    else if (n?.errors) preview += box('#b42318', '⚠ Normas: no se aplicó nada porque hay archivos inválidos:<br>' + n.errors.map(esc).join('<br>'));
+    else if (n) {
+      const c = k => n.items.filter(i => i.state === k && !i.skip).length, sk = n.items.filter(i => i.skip).length;
+      any = any || c('nueva') + c('cambia') > 0;
+      preview += `<div class="card"><b>Normas</b> · carpeta ${esc(n.folder)}<div class="muted">Más reciente en Dropbox: ${fmtDate(n.newest)} · Última sincronización aquí: ${fmtDate(info.normas?.at)}</div>
+        <p>${c('nueva')} nuevas · ${c('cambia')} se reemplazan · ${c('igual')} sin cambios${sk ? ` · ${sk} omitidas` : ''}</p>
+        ${n.items.map(i => `<div class="muted">• <b>${esc(i.form.name)}</b> (${esc(i.file)}, ${fmtDate(Date.parse(i.meta.server_modified))}): ${i.skip ? `<b>omitida</b>, tiene ${i.drafts} inspección(es) en curso` : i.state === 'nueva' ? 'nueva' : i.state === 'igual' ? 'sin cambios' : `cambia${i.local ? ` (${i.local.items}→${i.form.sections.reduce((a, x) => a + x.items.length, 0)} preguntas, ${i.local.fields}→${(i.form.fields || []).length} puntos comunes)` : ''}${i.editedLocally ? ' ⚠ editada aquí, se perderán esos cambios' : ''}`}</div>`).join('')}
+        <p class="muted">No se borran normas locales que no estén en Dropbox.</p></div>`;
+    }
+    if (m?.error) preview += box('#b42318', '⚠ Mantenedoras: ' + esc(m.error));
+    else if (m) {
+      any = any || !m.same;
+      preview += `<div class="card"><b>Mantenedoras</b> · ${esc(m.meta.name)}${m.sheet ? ' · hoja “' + esc(m.sheet) + '”' : ''}<div class="muted">Modificado en Dropbox: ${fmtDate(m.modified)} · Última sincronización aquí: ${fmtDate(info.mant?.at)}</div>
+        <p>${m.same ? `Ya están al día (${m.count} empresas).` : `Dropbox: <b>${m.count}</b> empresas · aquí: ${m.local}<br>+${m.diff.added} nuevas · −${m.diff.removed} se quitan · ${m.diff.changed} modificadas`}</p>
+        ${m.editedLocally && !m.same ? '<p class="muted">⚠ La lista de este teléfono se cargó o cambió a mano después de la última sincronización; será reemplazada (queda respaldo).</p>' : ''}
+        ${(m.warnings || []).map(w => `<p class="muted">⚠ ${esc(w)}</p>`).join('')}</div>`;
+    }
+    preview += any ? `<div class="row"><button data-a="syncApply">Confirmar y reemplazar</button><button class="sec" data-a="syncCancel">Cancelar</button></div><p class="muted">Antes de reemplazar se guarda un respaldo en este teléfono.</p>`
+      : `<p>Todo está al día. No hay nada que reemplazar.</p><button class="sec" data-a="syncCancel">Cerrar</button>`;
+  }
+  $('#app').innerHTML = header('Actualizar desde Dropbox', true) + `<main>
+  ${Dbx.connected ? '' : box('#b42318', 'Dropbox no está conectado. Conéctalo en la pantalla “Dropbox”.')}
+  <p class="muted">Solo se actualiza cuando tú lo pides: la app nunca baja ni reemplaza estos datos sola al abrirse.</p>
+  ${warns.map(w => box('#d99a00', '⚠ ' + esc(w))).join('')}
+  <div class="card"><b>Normas</b> · última sincronización: ${fmtDate(info.normas?.at)}<div class="muted">Dropbox, modificado: ${fmtDate(info.normas?.newest)}</div></div>
+  <div class="card"><b>Mantenedoras</b> · última sincronización: ${fmtDate(info.mant?.at)}<div class="muted">${Mant.list.length} empresas aquí · Dropbox, modificado: ${fmtDate(info.mant?.modified)}</div></div>
+  <label>Carpeta de las normas (.json) en Dropbox<input id="pNormas" value="${esc(localStorage.getItem('dbxPathNormas') || '')}" placeholder="/Maestros/Normas"></label>
+  <label>Excel de mantenedoras (.xlsx / .xls) en Dropbox<input id="pMant" value="${esc(localStorage.getItem('dbxPathMant') || '')}" placeholder="/Maestros/mantenedoras.xlsx"></label>
+  <label>Nombre de la hoja (vacío = primera hoja)<input id="pSheet" value="${esc(localStorage.getItem('dbxMantSheet') || '')}" placeholder="Mantenedoras"></label>
+  <p class="muted">Las rutas parten desde la raíz que ve la app (si es “App folder”, desde esa carpeta). Columnas del Excel: Mantenedor, N° Registro, Dirección, RUT; si falta alguna, no se aplica nada.</p>
+  <div class="row"><button data-a="syncCheck" data-k="both" ${busy || !Dbx.connected ? 'disabled' : ''}>⟳ Actualizar desde Dropbox</button></div>
+  <div class="row"><button class="sec" data-a="syncCheck" data-k="normas" ${busy || !Dbx.connected ? 'disabled' : ''}>Solo normas</button><button class="sec" data-a="syncCheck" data-k="mant" ${busy || !Dbx.connected ? 'disabled' : ''}>Solo mantenedoras</button></div>
+  ${busy ? `<p><b>⏳ ${esc(s.busy)}</b></p>` : ''}${preview}
+  ${bN || bM ? '<h2>Respaldos (volver atrás)</h2>' : ''}
+  ${bN ? `<button class="sec" data-a="syncUndo" data-k="normas">Restaurar normas anteriores (respaldo del ${fmtDate(bN.at)})</button>` : ''}
+  ${bM ? `<button class="sec" data-a="syncUndo" data-k="mant">Restaurar mantenedoras anteriores (respaldo del ${fmtDate(bM.at)})</button>` : ''}
+  </main>`;
+  const save = (id, key) => { $(id).onchange = e => { localStorage.setItem(key, e.target.value.trim()); toast('Ruta guardada'); }; };
+  save('#pNormas', 'dbxPathNormas'); save('#pMant', 'dbxPathMant'); save('#pSheet', 'dbxMantSheet');
 }
 
 /* ---------- Acceso y administración ---------- */
@@ -364,7 +426,7 @@ const toB64 = buf => new Promise(ok => { const r = new FileReader(); r.onload = 
 const fromB64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
 
 /* ---------- Acciones ---------- */
-const ADMIN_ACTIONS = ['settings', 'config', 'create', 'importCfg', 'exportCfg', 'excel', 'template', 'lists', 'delForm', 'addSec', 'delSec', 'up', 'addItem', 'delItem', 'delInsp', 'users', 'userAdd', 'userPin', 'userDel', 'mant', 'mantImport', 'dbxConnect', 'dbxOff', 'histDel'];
+const ADMIN_ACTIONS = ['settings', 'config', 'create', 'importCfg', 'exportCfg', 'excel', 'template', 'lists', 'delForm', 'addSec', 'delSec', 'up', 'addItem', 'delItem', 'delInsp', 'users', 'userAdd', 'userPin', 'userDel', 'mant', 'mantImport', 'dbxConnect', 'dbxOff', 'histDel', 'sync', 'syncCheck', 'syncApply', 'syncCancel', 'syncUndo'];
 const actions = {
   home: () => go({ name: 'home' }),
   logout: () => { Auth.remember(null); view = { name: 'home' }; render(); },
@@ -424,6 +486,37 @@ const actions = {
     const f = { ...view.form, mantenedoras: Mant.list };
     if (f.template) f.template = await toB64(f.template);
     download(new Blob([JSON.stringify(f)], { type: 'application/json' }), `config ${f.name.replace(/[^\w-]+/g, '_')}.json`);
+  },
+  sync() { view.sync = null; go({ name: 'sync' }); },
+  async syncCheck(b) {
+    if (Sync.busy) return;
+    if (!navigator.onLine) return toast('Sin conexión: no se puede consultar Dropbox.');
+    const kinds = b.dataset.k === 'both' ? ['normas', 'mant'] : [b.dataset.k], me = view, show = () => { if (view === me) render(); };
+    Sync.busy = true; me.sync = { busy: 'Conectando con Dropbox…' }; show();
+    try { me.sync = { plan: await Sync.prepare(kinds, msg => { me.sync = { busy: msg }; show(); }) }; }
+    catch (e) { me.sync = { error: e.message }; }
+    Sync.busy = false; show();
+  },
+  async syncApply() {
+    const me = view, plan = me.sync?.plan;
+    if (!plan || Sync.busy) return;
+    if (!confirm('¿Reemplazar ahora lo local por lo que hay en Dropbox? Se guarda un respaldo antes.')) return;
+    Sync.busy = true; me.sync = { busy: 'Aplicando cambios…' }; render();
+    try { me.sync = { done: await Sync.apply(plan) }; toast('Actualización terminada ✔'); }
+    catch (e) { me.sync = { error: e.message }; }
+    Sync.busy = false; if (view === me) render();
+  },
+  syncCancel() { view.sync = null; render(); },
+  async syncUndo(b) {
+    if (b.dataset.k === 'normas') {
+      const risk = await Sync.restoreRisk();
+      if (!confirm(risk ? `Hay ${risk} inspección(es) iniciadas con la versión nueva; volver atrás puede desordenar sus respuestas. ¿Restaurar igual?` : '¿Volver a las normas anteriores a la última actualización?')) return;
+      const n = await Sync.restoreNormas(); view.sync = { done: [`Se restauraron ${n} norma(s) al respaldo.`] };
+    } else {
+      if (!confirm('¿Volver a la lista de mantenedoras anterior a la última actualización?')) return;
+      const n = await Sync.restoreMant(); view.sync = { done: [`Se restauró la lista anterior (${n} empresas).`] };
+    }
+    render();
   },
   async excel() { await importExcels(view.form); render(); },
   async template() {
