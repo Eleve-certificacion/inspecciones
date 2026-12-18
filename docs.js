@@ -243,11 +243,11 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
   const val = f => insp.data[f.id] || '';
   const show = f => f.type === 'date' && val(f) ? val(f).split('-').reverse().join('-') : val(f);
   for (const f of form.fields) {
-    if (f.t === undefined || !val(f)) continue;
+    if (f.t === undefined || f.pdfOnly || !val(f)) continue;   /* pdfOnly: solo va en el PDF */
     const tbl = tables[f.t], tr = tbl && kids(tbl, 'tr')[f.r], tc = tr && kids(tr, 'tc')[f.c];
     if (tc) setCell(doc, tc, show(f));
   }
-  const find = re => { const f = form.fields.find(x => re.test(x.id) && val(x)); return f ? val(f) : ''; };
+  const find = re => { const f = form.fields.find(x => !x.pdfOnly && re.test(x.id) && val(x)); return f ? val(f) : ''; };
   /* Textos de la portada que se reemplazan (cada plantilla de norma usa los suyos; se comparan sin importar mayúsculas ni espacios dobles) */
   const edificio = find(/\/ Edificio$/i), direccion = find(/GENERALES \/ Dirección$/i), equipos = find(/\/ Equipos$/i) && 'Ascensores ' + find(/\/ Equipos$/i);
   const cover = {
@@ -262,7 +262,7 @@ async function fillDocx(templateBuffer, form, insp, photoStore, opts) {
     if (s.includes('{{')) {
       const out = s.replace(/\{\{([^{}]+)\}\}/g, (m, k) => {
         const f = form.fields.find(x => x.label === k.trim());
-        return f ? show(f) : m;
+        return f ? (f.pdfOnly ? '' : show(f)) : m;
       });
       if (out !== s) setParagraph(doc, p, out);
     }

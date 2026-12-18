@@ -131,7 +131,7 @@ async function viewConfig() {
   <button class="sec" data-a="lists">Cargar listas desde Excel</button>
   <p class="muted">En ese Excel, la fila 1 lleva el nombre exacto del campo y debajo van sus opciones.</p>
   ${f.fields.map((x, i) => `<details data-k="f${i}" ${view.open?.['f' + i] ? 'open' : ''}><summary>${esc(x.group)} / ${esc(x.label)} ${x.options.length ? '▾' : ''}</summary>
-    <label>Tipo<select data-e="type" data-i="${i}">${[['text', 'Texto'], ['date', 'Fecha'], ['list', 'Lista desplegable']].map(([v, l]) => `<option value="${v}" ${x.type === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+    <label>Tipo<select data-e="type" data-i="${i}">${[['text', 'Texto'], ['date', 'Fecha'], ['time', 'Hora'], ['list', 'Lista desplegable']].map(([v, l]) => `<option value="${v}" ${x.type === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
     <label>Opciones (una por línea)<textarea data-e="options" data-i="${i}" rows="4">${esc(x.options.join('\n'))}</textarea></label>
     <label>Valor precargado<input data-e="def" data-i="${i}" value="${esc(x.def)}"></label></details>`).join('')}
   </main>`;
@@ -152,6 +152,7 @@ async function editConfig(e) {
 /* ---------- Llenado en terreno ---------- */
 async function startInspection(form) {
   const insp = { id: uid(), userId: Auth.user.id, formId: form.id, created: Date.now(), updated: Date.now(), title: '', data: {}, answers: {}, general: [{ text: '', photos: [] }], modGeneral: {} };
+  form.sections.forEach(s => s.items.forEach(it => { if (it.def && ['SI', 'NO', 'N/A'].includes(it.def)) insp.answers[it.id] = { v: it.def }; }));
   form.fields.forEach(f => { if (f.def) insp.data[f.id] = f.def; });
   await DB.put('insp', insp);
   go({ name: 'fill', id: insp.id, page: 0 });
@@ -178,8 +179,10 @@ async function thumbs(ids, attrs) {
 async function itemHtml(it) {
   const a = view.insp.answers[it.id] || {};
   const falta = a.v === 'NO' && view.flag && missingNo(view.form, view.insp).find(m => m.item.id === it.id)?.falta;
+  const opts = Array.isArray(it.opts) && it.opts.length ? ['SI', 'NO', 'N/A'].filter(v => it.opts.includes(v)) : ['SI', 'NO', 'N/A'];
   return `<div class="card item ${falta ? 'bad' : ''}" id="it-${it.id}"><div><b>${esc(it.code)}</b> ${esc(it.text)}</div>
-  <div class="yn">${['SI', 'NO', 'N/A'].map(v => `<button class="${a.v === v ? 'sel ' + v.replace('/', '') : ''}" data-a="ans" data-item="${it.id}" data-v="${v}">${v}</button>`).join('')}</div>
+  ${it.help ? `<p class="muted">${esc(it.help)}</p>` : ''}
+  <div class="yn">${opts.map(v => `<button class="${a.v === v ? 'sel ' + v.replace('/', '') : ''}" data-a="ans" data-item="${it.id}" data-v="${v}">${v}</button>`).join('')}</div>
   ${a.v === 'NO' ? `<textarea data-obs="${it.id}" placeholder="Comentario (obligatorio)" rows="3">${esc(a.obs)}</textarea>${await thumbs(a.photos || [], `data-item="${it.id}"`)}${falta ? `<p class="warn">⚠ Falta ${falta}</p>` : ''}` : ''}</div>`;
 }
 async function viewFill() {
@@ -428,7 +431,15 @@ const actions = {
     if (!file) return;
     const buf = await file.arrayBuffer(), f = view.form;
     const fields = await readTemplateFields(buf);
-    fields.forEach(x => { const old = f.fields.find(o => o.id === x.id); if (old) Object.assign(x, { type: old.type, options: old.options, def: old.def }); });
+    fields.forEach(x => { const old = f.fields.find(o => o.id === x.id); if (old) { Object.assign(x, { type: old.type, options: old.options, def: old.def }); if (old.optional) x.optional = true; if (old.pdfOnly) x.pdfOnly = true; } });
+    /* Campos que no están en la plantilla Word (p. ej. Hora de inicio/término, solo PDF) se conservan en su lugar */
+    f.fields.forEach((old, k) => {
+      if (fields.some(x => x.id === old.id) || old.t !== undefined && !old.pdfOnly) return;
+      let at = -1; fields.forEach((x, j) => { if (x.group === old.group) at = j; });
+      const prev = f.fields.slice(0, k).reverse().find(o => fields.some(x => x.id === o.id));
+      const after = prev ? fields.findIndex(x => x.id === prev.id) : at;
+      fields.splice(after >= 0 ? after + 1 : fields.length, 0, old);
+    });
     Object.assign(f, { template: buf, templateName: file.name, fields });
     await DB.put('forms', f); toast(`Plantilla cargada: ${fields.length} datos detectados`); render();
   },
