@@ -57,7 +57,10 @@ async function savePhoto(file) {
 }
 
 let view = { name: 'home' };
-function go(v) { view = v; render(); window.scrollTo(0, 0); }
+function go(v) { view = v; render().catch(showErr); window.scrollTo(0, 0); }
+/* Si una pantalla falla, se avisa en vez de quedarse "sin hacer nada" */
+function showErr(e) { console.error(e); toast(e instanceof ReferenceError && /Sync/.test(e.message) ? 'Falta subir la versión nueva de dbx.js al hosting (la app tiene una versión mezclada).' : 'Error: ' + e.message); }
+window.addEventListener('unhandledrejection', e => showErr(e.reason || new Error('desconocido')));
 async function render() {
   if (!Auth.user) return viewLogin();
   if (['config', 'settings', 'users', 'mant', 'sync'].includes(view.name) && !Auth.isAdmin()) view = { name: 'home' };
@@ -487,7 +490,10 @@ const actions = {
     if (f.template) f.template = await toB64(f.template);
     download(new Blob([JSON.stringify(f)], { type: 'application/json' }), `config ${f.name.replace(/[^\w-]+/g, '_')}.json`);
   },
-  sync() { view.sync = null; go({ name: 'sync' }); },
+  sync() {
+    if (typeof Sync === 'undefined') return toast('Falta subir la versión nueva de dbx.js al hosting.');
+    view.sync = null; go({ name: 'sync' });
+  },
   async syncCheck(b) {
     if (Sync.busy) return;
     if (!navigator.onLine) return toast('Sin conexión: no se puede consultar Dropbox.');
